@@ -1,0 +1,427 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Zapo Adapter</title>
+  <meta name="description" content="Drop-in Baileys-compatible WASocket adapter and lossless persistent file store built on zapo-js (Node.js 20/22/24+)" />
+  <meta property="og:title" content="Zapo Adapter" />
+  <meta property="og:description" content="Drop-in Baileys-compatible WASocket adapter and lossless persistent file store built on zapo-js (Node.js 20/22/24+)" />
+  <link rel="icon" type="image/x-icon" href="https://raw.githubusercontent.com/upload-file-lab/fileupload7/main/uploads/1771669379578.jpeg?format=png&name=900x900">
+  <script src="https://cdn.tailwindcss.com"></script>
+
+  <script>
+    (function() {
+      try {
+        const savedTheme = localStorage.getItem('theme') || 'light';
+        if (savedTheme === 'dark') {
+          document.documentElement.classList.add('dark');
+        } else {
+          document.documentElement.classList.remove('dark');
+        }
+      } catch (e) {}
+    })();
+  </script>
+
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            'heading': ['"IBM Plex Mono"', 'monospace'],
+            'body': ['"IBM Plex Mono"', 'monospace'],
+          },
+          colors: {
+            'blackish': '#333',
+            'whitish': '#f2f7f5',
+          }
+        }
+      }
+    }
+  </script>
+
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+
+  <style>
+    body {
+      font-family: 'IBM Plex Mono', monospace;
+      letter-spacing: -0.02em;
+      transition: background-color 0.2s ease, color 0.2s ease;
+    }
+
+    ::-webkit-scrollbar { width: 8px; height: 8px; }
+    ::-webkit-scrollbar-track { background: #f2f7f5; }
+    .dark ::-webkit-scrollbar-track { background: #111; }
+    ::-webkit-scrollbar-thumb { background: #ddd; }
+    .dark ::-webkit-scrollbar-thumb { background: #333; }
+
+    .raised-shadow {
+      box-shadow: 0.4rem 0.4rem 0 #ccc;
+      transition: box-shadow 0.2s ease, transform 0.2s ease;
+    }
+    .dark .raised-shadow { box-shadow: 0.4rem 0.4rem 0 #222; }
+    .raised-shadow:hover {
+      transform: translate(0.1rem, 0.1rem);
+      box-shadow: 0.2rem 0.2rem 0 #ccc;
+    }
+    .dark .raised-shadow:hover { box-shadow: 0.2rem 0.2rem 0 #222; }
+
+    .theme-toggle-btn {
+      position: fixed;
+      top: 20px;
+      right: 20px;
+      z-index: 1000;
+      width: 50px;
+      height: 50px;
+      border-radius: 0;
+      border: 2px solid #222;
+      background: #fff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      box-shadow: 0.3rem 0.3rem 0 #ccc;
+      transition: all 0.2s ease;
+    }
+    .dark .theme-toggle-btn {
+      background: #000;
+      border: 2px solid #333;
+      box-shadow: 0.3rem 0.3rem 0 #222;
+    }
+    .theme-toggle-btn:hover {
+      transform: translate(0.1rem, 0.1rem);
+      box-shadow: 0.2rem 0.2rem 0 #ccc;
+    }
+    .dark .theme-toggle-btn:hover {
+      box-shadow: 0.2rem 0.2rem 0 #222;
+    }
+
+    .badge {
+      display: inline-block;
+      padding: 0.25rem 0.75rem;
+      border: 2px solid #222;
+      font-size: 0.75rem;
+      font-weight: 500;
+      background: #f2f7f5;
+      transition: opacity 0.2s ease;
+    }
+    .dark .badge {
+      border: 2px solid #333;
+      background: #111;
+    }
+
+    input, textarea, input:focus, textarea:focus {
+      border: 2px solid #333 !important;
+      background: transparent !important;
+      padding: 0.6rem 0.75rem !important;
+      border-radius: 0 !important;
+      outline: none !important;
+      color: #333 !important;
+      transition: border-color 0.2s ease;
+      width: 100%;
+      font: inherit;
+      font-size: 0.9rem;
+    }
+    .dark input, .dark textarea, .dark input:focus, .dark textarea:focus {
+      border-color: #fff !important;
+      color: #fff !important;
+    }
+
+    .action-btn {
+      border: 2px solid #333;
+      padding: 0.6rem 1.5rem;
+      font-weight: 600;
+      background: transparent;
+      box-shadow: 0.3rem 0.3rem 0 #ccc;
+      transition: all 0.2s ease;
+      color: #333;
+      cursor: pointer;
+      font-family: inherit;
+      font-size: 0.85rem;
+    }
+    .dark .action-btn {
+      border-color: #fff;
+      box-shadow: 0.3rem 0.3rem 0 #222;
+      color: #fff;
+    }
+    .action-btn:hover:not(:disabled) {
+      transform: translate(0.1rem, 0.1rem);
+      box-shadow: 0.2rem 0.2rem 0 #ccc;
+    }
+    .dark .action-btn:hover:not(:disabled) {
+      box-shadow: 0.2rem 0.2rem 0 #222;
+    }
+
+    pre {
+      border: 2px solid #333;
+      background: rgba(0,0,0,0.04);
+      padding: 0.75rem;
+      font-size: 0.72rem;
+      overflow-x: auto;
+      line-height: 1.55;
+      margin-top: 0.75rem;
+      color: #333;
+      font-family: inherit;
+      max-height: 260px;
+    }
+    .dark pre {
+      border-color: #fff;
+      background: rgba(255,255,255,0.06);
+      color: #fff;
+    }
+
+    p code, li code, .meta code, h2 code {
+      font-family: inherit;
+      font-size: 0.85em;
+      border: 1px solid #333;
+      padding: 0 0.3rem;
+      background: rgba(0,0,0,0.04);
+    }
+    .dark p code, .dark li code, .dark .meta code, .dark h2 code {
+      border-color: #fff;
+      background: rgba(255,255,255,0.06);
+    }
+
+    .chip {
+      font-family: inherit;
+      font-size: 0.7rem;
+      padding: 0.2rem 0.55rem;
+      border: 2px solid #333;
+      background: #f2f7f5;
+      display: inline-block;
+    }
+    .dark .chip {
+      border-color: #fff;
+      background: #111;
+    }
+
+    .fade-in {
+      animation: fadeIn 0.3s ease-in;
+    }
+    @keyframes fadeIn {
+      from { opacity: 0; transform: translateY(-10px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+  </style>
+</head>
+<body class="font-body bg-whitish text-blackish dark:bg-black dark:text-white min-h-screen">
+
+  <button id="themeToggle" class="theme-toggle-btn" aria-label="Toggle theme">
+    <svg id="theme-toggle-light-icon" class="w-5 h-5 text-black dark:text-white" fill="currentColor" viewBox="0 0 20 20">
+      <path d="M10 2a1 1 0 011 1v1a1 1 0 11-2 0V3a1 1 0 011-1zm4 8a4 4 0 11-8 0 4 4 0 018 0zm-.464 4.95l.707.707a1 1 0 001.414-1.414l-.707-.707a1 1 0 00-1.414 1.414zm2.12-10.607a1 1 0 010 1.414l-.706.707a1 1 0 11-1.414-1.414l.707-.707a1 1 0 011.414 0zM17 11a1 1 0 100-2h-1a1 1 0 100 2h1zm-7 4a1 1 0 011 1v1a1 1 0 11-2 0v-1a1 1 0 011-1zM5.05 6.464A1 1 0 106.465 5.05l-.708-.707a1 1 0 00-1.414 1.414l.707.707zm1.414 8.486l-.707.707a1 1 0 01-1.414-1.414l.707-.707a1 1 0 011.414 1.414zM4 11a1 1 0 100-2H3a1 1 0 000 2h1z"></path>
+    </svg>
+    <svg id="theme-toggle-dark-icon" class="w-5 h-5 text-black dark:text-white hidden" fill="currentColor" viewBox="0 0 20 20">
+      <path d="M17.293 13.293A8 8 0 016.707 2.707a8.001 8.001 0 1010.586 10.586z"></path>
+    </svg>
+  </button>
+
+  <header class="border-b-2 border-blackish dark:border-white">
+    <div class="max-w-5xl mx-auto px-6 pr-20 py-5 flex justify-between items-center gap-3 flex-wrap">
+      <div>
+        <h1 class="text-2xl font-extrabold font-heading tracking-tight">Zapo Adapter</h1>
+        <p class="text-sm opacity-70 mt-1">
+          Drop-in Baileys-compatible WASocket facade &amp; persistent file store on <code>zapo-js</code> · Node.js 20 / 22 / 24+
+        </p>
+      </div>
+      <a href="https://github.com/iyayn-ajah/zapo-baileys-adapter" target="_blank" rel="noopener noreferrer" class="badge hover:opacity-80">GitHub ↗</a>
+    </div>
+  </header>
+
+  <main class="max-w-5xl mx-auto px-6 py-8">
+    <div class="grid gap-5 grid-cols-1 md:grid-cols-2">
+
+      <section class="md:col-span-2 border-2 border-blackish dark:border-white p-5 raised-shadow">
+        <h2 class="text-base font-bold font-heading mb-3">Install &amp; Pairing Quick Reference</h2>
+        <div class="grid gap-4 grid-cols-1 md:grid-cols-2">
+          <div>
+            <p class="text-xs opacity-70 mb-2">
+              Drop-in alias in <code>package.json</code> (uses <code>zapo-js-core</code> internally, no circular conflicts, zero native addons):
+            </p>
+            <pre>{
+  "dependencies": {
+    "baileys": "github:iyayn-ajah/zapo-baileys-adapter"
+  }
+}
+
+// or: "@whiskeysockets/baileys": "github:iyayn-ajah/zapo-baileys-adapter"
+// or: "zapo-js": "github:iyayn-ajah/zapo-baileys-adapter"</pre>
+          </div>
+          <div>
+            <p class="text-xs opacity-70 mb-2">
+              Supports QR code, auto pairing code, and custom 8-character Crockford base32 codes:
+            </p>
+            <pre>// Auto-generated pairing code
+await sock.requestPairingCode('6281234567890')
+
+// Custom code (Baileys-style)
+await sock.requestPairingCode('6281234567890', 'ABCD-1234')
+
+// zapo-js-style (silent push + custom code)
+await sock.requestPairingCode('6281234567890', false, 'ABCD1234')</pre>
+          </div>
+        </div>
+      </section>
+
+      <section class="border-2 border-blackish dark:border-white p-5 raised-shadow">
+        <h2 class="text-base font-bold font-heading mb-3">Module Overview</h2>
+        <div id="overview-meta" class="text-xs opacity-70">Loading module exports…</div>
+        <div class="chips flex flex-wrap gap-1.5 mt-3" id="export-chips"></div>
+      </section>
+
+      <section class="border-2 border-blackish dark:border-white p-5 raised-shadow">
+        <h2 class="text-base font-bold font-heading mb-3">Persistent Store Domains</h2>
+        <div id="store-meta" class="text-xs opacity-70">Checking session store…</div>
+        <div class="chips flex flex-wrap gap-1.5 mt-3" id="domain-chips"></div>
+        <div class="flex gap-2 items-center flex-wrap mt-4">
+          <button type="button" id="btn-version" class="action-btn">Fetch WA Web Version</button>
+        </div>
+        <pre id="version-out" hidden></pre>
+      </section>
+
+      <section class="border-2 border-blackish dark:border-white p-5 raised-shadow">
+        <h2 class="text-base font-bold font-heading mb-3">JID Decoder &amp; Type Flags</h2>
+        <label for="jid-input" class="block mb-1.5 text-xs font-medium opacity-75">JID (user, group, LID, broadcast, newsletter)</label>
+        <input id="jid-input" type="text" value="6281234567890:1@s.whatsapp.net" />
+        <button type="button" id="btn-decode" class="action-btn">Decode JID</button>
+        <pre id="decode-out" hidden></pre>
+      </section>
+
+      <section class="border-2 border-blackish dark:border-white p-5 raised-shadow">
+        <h2 class="text-base font-bold font-heading mb-3">Compare JIDs</h2>
+        <label for="jid-a" class="block mb-1.5 text-xs font-medium opacity-75">JID A</label>
+        <input id="jid-a" type="text" value="6281234567890:1@s.whatsapp.net" />
+        <label for="jid-b" class="block mb-1.5 text-xs font-medium opacity-75">JID B</label>
+        <input id="jid-b" type="text" value="6281234567890@s.whatsapp.net" />
+        <button type="button" id="btn-compare" class="action-btn">Compare</button>
+        <pre id="compare-out" hidden></pre>
+      </section>
+
+      <section class="border-2 border-blackish dark:border-white p-5 raised-shadow">
+        <h2 class="text-base font-bold font-heading mb-3">Message ID Generator</h2>
+        <label for="prefix-input" class="block mb-1.5 text-xs font-medium opacity-75">Prefix</label>
+        <input id="prefix-input" type="text" value="3EB0" />
+        <button type="button" id="btn-msgid" class="action-btn">Generate ID</button>
+        <pre id="msgid-out" hidden></pre>
+      </section>
+
+      <section class="border-2 border-blackish dark:border-white p-5 raised-shadow">
+        <h2 class="text-base font-bold font-heading mb-3">Message Envelope Builder</h2>
+        <label for="msg-jid" class="block mb-1.5 text-xs font-medium opacity-75">Recipient JID</label>
+        <input id="msg-jid" type="text" value="6281234567890@s.whatsapp.net" />
+        <label for="msg-text" class="block mb-1.5 text-xs font-medium opacity-75">Text</label>
+        <textarea id="msg-text" rows="2">Hello from zapo-adapter</textarea>
+        <button type="button" id="btn-genmsg" class="action-btn">Build Message</button>
+        <pre id="genmsg-out" hidden></pre>
+      </section>
+
+    </div>
+  </main>
+
+  <script>
+    /* ---------- Theme toggle ---------- */
+    const themeToggleBtn = document.getElementById('themeToggle')
+    const themeToggleLightIcon = document.getElementById('theme-toggle-light-icon')
+    const themeToggleDarkIcon = document.getElementById('theme-toggle-dark-icon')
+    const htmlEl = document.documentElement
+
+    function updateThemeIcons() {
+      const isDark = htmlEl.classList.contains('dark')
+      themeToggleLightIcon.classList.toggle('hidden', isDark)
+      themeToggleDarkIcon.classList.toggle('hidden', !isDark)
+    }
+
+    themeToggleBtn.addEventListener('click', () => {
+      const isDark = htmlEl.classList.contains('dark')
+      if (isDark) {
+        htmlEl.classList.remove('dark')
+        localStorage.setItem('theme', 'light')
+      } else {
+        htmlEl.classList.add('dark')
+        localStorage.setItem('theme', 'dark')
+      }
+      updateThemeIcons()
+    })
+
+    updateThemeIcons()
+
+    /* ---------- App logic ---------- */
+    function showJson(id, data) {
+      const el = document.getElementById(id)
+      el.textContent = JSON.stringify(data, null, 2)
+      el.hidden = false
+    }
+
+    function renderChips(containerId, items) {
+      const el = document.getElementById(containerId)
+      el.replaceChildren()
+      for (const item of items) {
+        const span = document.createElement('span')
+        span.className = 'chip'
+        span.textContent = item
+        el.appendChild(span)
+      }
+    }
+
+    async function loadInitial() {
+      try {
+        const [infoRes, storeRes] = await Promise.all([
+          fetch('/api/info'),
+          fetch('/api/store/status?sessionId=default')
+        ])
+        const info = await infoRes.json()
+        const store = await storeRes.json()
+
+        document.getElementById('overview-meta').textContent =
+          `Node ${info.nodeVersion} · ${info.exports.length} exports · server: ${info.serverNet}`
+        renderChips('export-chips', info.exports)
+
+        document.getElementById('store-meta').textContent =
+          `Session "${store.sessionId}" · registered: ${store.registered} · LID mappings: ${store.lidMappingCount}`
+        renderChips('domain-chips', store.availableDomains)
+      } catch (err) {
+        document.getElementById('overview-meta').textContent = `Error: ${err.message}`
+      }
+    }
+
+    document.getElementById('btn-version').addEventListener('click', async () => {
+      const res = await fetch('/api/version')
+      showJson('version-out', await res.json())
+    })
+
+    document.getElementById('btn-decode').addEventListener('click', async () => {
+      const jid = document.getElementById('jid-input').value
+      const res = await fetch(`/api/jid/decode?jid=${encodeURIComponent(jid)}`)
+      showJson('decode-out', await res.json())
+    })
+
+    document.getElementById('btn-compare').addEventListener('click', async () => {
+      const a = document.getElementById('jid-a').value
+      const b = document.getElementById('jid-b').value
+      const res = await fetch(`/api/jid/compare?a=${encodeURIComponent(a)}&b=${encodeURIComponent(b)}`)
+      showJson('compare-out', await res.json())
+    })
+
+    document.getElementById('btn-msgid').addEventListener('click', async () => {
+      const prefix = document.getElementById('prefix-input').value
+      const res = await fetch(`/api/message/id?prefix=${encodeURIComponent(prefix)}`)
+      showJson('msgid-out', await res.json())
+    })
+
+    document.getElementById('btn-genmsg').addEventListener('click', async () => {
+      const jid = document.getElementById('msg-jid').value
+      const text = document.getElementById('msg-text').value
+      const res = await fetch('/api/message/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jid, text })
+      })
+      showJson('genmsg-out', await res.json())
+    })
+
+    loadInitial()
+  </script>
+</body>
+</html>
