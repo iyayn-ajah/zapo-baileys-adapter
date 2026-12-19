@@ -1,0 +1,5 @@
+{
+  "name": "Zapo Adapter",
+  "description": "Baileys-compatible WASocket adapter and lossless persistent file store built on zapo-js",
+  "requestFramePermissions": []
+}

@@ -1,0 +1,1771 @@
+import { EventEmitter } from 'node:events'
+import crypto from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+import { Readable } from 'node:stream'
+import {
+  WaClient,
+  proto as rawProto,
+  WA_DISCONNECT_REASONS,
+  WA_VERSION,
+  fetchLatestWaWebVersion,
+  downloadMediaMessage as zapoDownloadMediaMessage,
+  WaMediaCrypto,
+  getContentType as zapoGetContentType,
+  unwrapMessage,
+  delay as zapoDelay,
+  toUserJid,
+  splitJid,
+  parseJidFull,
+  normalizeRecipientJid,
+  createNoopLogger,
+  ConsoleLogger,
+  PinoLogger,
+  createPinoLogger,
+  createStore,
+  defineWaClientPlugin,
+  isGroupJid,
+  isBroadcastJid,
+  isStatusBroadcastJid,
+  isUserJid,
+  isNewsletterJid,
+  isLidJid,
+  isBotJid,
+  isHostedDeviceJid,
+  buildDeviceJid,
+  WA_BROWSERS
+} from 'zapo-js-core'
+import { createZapoStore, createZapoFileBackend } from './zapo-store.js'
+
+export {
+  WaClient,
+  WA_DISCONNECT_REASONS,
+  WA_VERSION,
+  WA_BROWSERS,
+  fetchLatestWaWebVersion,
+  WaMediaCrypto,
+  unwrapMessage,
+  toUserJid,
+  splitJid,
+  parseJidFull,
+  normalizeRecipientJid,
+  createNoopLogger,
+  ConsoleLogger,
+  PinoLogger,
+  createPinoLogger,
+  createStore,
+  defineWaClientPlugin,
+  isGroupJid,
+  isBroadcastJid,
+  isStatusBroadcastJid,
+  isUserJid,
+  isNewsletterJid,
+  isLidJid,
+  isBotJid,
+  isHostedDeviceJid,
+  buildDeviceJid,
+  createZapoStore,
+  createZapoFileBackend
+}
+
+export const S_WHATSAPP_NET = 's.whatsapp.net'
+export const DEFAULT_ORIGIN = 'https://web.whatsapp.com'
+export const STORIES_JID = 'status@broadcast'
+export const META_AI_JID = '13135550002@c.us'
+
+export const Browsers = {
+  ubuntu: (browser) => ['Ubuntu', browser, '22.04.4'],
+  macOS: (browser) => ['Mac OS', browser, '14.4.1'],
+  windows: (browser) => ['Windows', browser, '10.0.22631'],
+  baileys: (browser) => ['Baileys', browser, '6.5.0'],
+  appropriate: (browser) => [process.platform === 'darwin' ? 'Mac OS' : process.platform === 'win32' ? 'Windows' : 'Ubuntu', browser, '1.0.0']
+}
+
+export const isJidGroup = (jid) => Boolean(jid && isGroupJid(String(jid)))
+export const isJidBroadcast = (jid) => Boolean(jid && isBroadcastJid(String(jid)))
+export const isJidStatusBroadcast = (jid) => Boolean(jid && isStatusBroadcastJid(String(jid)))
+export const isJidUser = (jid) => Boolean(jid && isUserJid(String(jid)))
+export const isJidNewsletter = (jid) => Boolean(jid && isNewsletterJid(String(jid)))
+export const isLidUser = (jid) => Boolean(jid && isLidJid(String(jid)))
+export const isJidBot = (jid) => Boolean(jid && isBotJid(String(jid)))
+export const isHostedJid = (jid) => Boolean(jid && isHostedDeviceJid(String(jid)))
+
+export function jidEncode(user, server, device, agent) {
+  return `${user || ''}${agent ? `_${agent}` : ''}${device ? `:${device}` : ''}@${server}`
+}
+
+export const BufferJSON = {
+  replacer: (_k, value) => {
+    if (Buffer.isBuffer(value) || value instanceof Uint8Array) {
+      return { type: 'Buffer', data: Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString('base64') }
+    }
+    if (value && typeof value === 'object' && value.type === 'Buffer' && value.data !== undefined) {
+      const buf = typeof value.data === 'string'
+        ? Buffer.from(value.data, 'base64')
+        : Buffer.from(value.data)
+      return { type: 'Buffer', data: buf.toString('base64') }
+    }
+    return value
+  },
+  reviver: (_k, value) => {
+    if (typeof value === 'object' && value !== null && value.type === 'Buffer' && value.data !== undefined) {
+      return typeof value.data === 'string'
+        ? Buffer.from(value.data, 'base64')
+        : Buffer.from(value.data)
+    }
+    return value
+  }
+}
+
+export function initAuthCreds() {
+  return {
+    noiseKey: { private: crypto.randomBytes(32), public: crypto.randomBytes(32) },
+    pairingEphemeralKeyPair: { private: crypto.randomBytes(32), public: crypto.randomBytes(32) },
+    signedIdentityKey: { private: crypto.randomBytes(32), public: crypto.randomBytes(32) },
+    signedPreKey: {
+      keyPair: { private: crypto.randomBytes(32), public: crypto.randomBytes(32) },
+      signature: crypto.randomBytes(64),
+      keyId: 1
+    },
+    registrationId: crypto.randomInt(1, 16380),
+    advSecretKey: crypto.randomBytes(32).toString('base64'),
+    processedHistoryMessages: [],
+    nextPreKeyId: 1,
+    firstUnuploadedPreKeyId: 1,
+    accountSyncCounter: 0,
+    accountSettings: { unarchiveChats: false },
+    registered: false,
+    pairingCode: undefined,
+    me: undefined
+  }
+}
+
+export function makeInMemoryStore(_config = {}) {
+  const chats = new Map()
+  const contacts = {}
+  const messages = {}
+  const groupMetadata = {}
+  const presences = {}
+
+  const ensureChatMessages = (jid) => {
+    if (!messages[jid]) messages[jid] = []
+    return messages[jid]
+  }
+
+  return {
+    chats,
+    contacts,
+    messages,
+    groupMetadata,
+    presences,
+    bind(ev) {
+      if (!ev || typeof ev.on !== 'function') return
+      ev.on('messages.upsert', ({ messages: list }) => {
+        for (const msg of list || []) {
+          const jid = msg?.key?.remoteJid
+          if (!jid) continue
+          const arr = ensureChatMessages(jid)
+          const idx = msg.key?.id ? arr.findIndex(m => m?.key?.id === msg.key.id) : -1
+          if (idx >= 0) arr[idx] = msg
+          else arr.push(msg)
+        }
+      })
+      ev.on('contacts.upsert', (list) => {
+        for (const c of list || []) {
+          if (c?.id) contacts[c.id] = { ...(contacts[c.id] || {}), ...c }
+        }
+      })
+      ev.on('groups.update', (list) => {
+        for (const g of list || []) {
+          if (g?.id) groupMetadata[g.id] = { ...(groupMetadata[g.id] || {}), ...g }
+        }
+      })
+      ev.on('presence.update', ({ id, presences: p }) => {
+        if (id && p) presences[id] = { ...(presences[id] || {}), ...p }
+      })
+    },
+    async loadMessage(jid, id) {
+      const arr = messages[jid] || []
+      return arr.find(m => m?.key?.id === id)
+    },
+    writeToFile(filePath) {
+      const data = {
+        chats: Array.from(chats.entries()),
+        contacts,
+        messages,
+        groupMetadata
+      }
+      fs.writeFileSync(filePath, JSON.stringify(data, BufferJSON.replacer))
+    },
+    readFromFile(filePath) {
+      if (!fs.existsSync(filePath)) return
+      const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'), BufferJSON.reviver)
+      if (Array.isArray(raw?.chats)) {
+        chats.clear()
+        for (const [k, v] of raw.chats) chats.set(k, v)
+      }
+      if (raw?.contacts) Object.assign(contacts, raw.contacts)
+      if (raw?.messages) Object.assign(messages, raw.messages)
+      if (raw?.groupMetadata) Object.assign(groupMetadata, raw.groupMetadata)
+    }
+  }
+}
+
+export function getAggregateVotesInPollMessage({ message, pollUpdates } = {}) {
+  const options =
+    message?.pollCreationMessage?.options ||
+    message?.pollCreationMessageV2?.options ||
+    message?.pollCreationMessageV3?.options ||
+    []
+  const result = options.map(opt => ({
+    name: opt.optionName || '',
+    voters: []
+  }))
+  if (Array.isArray(pollUpdates)) {
+    for (const upd of pollUpdates) {
+      const voter = upd?.pollUpdateMessageKey?.participant || upd?.pollUpdateMessageKey?.remoteJid || ''
+      const selected = upd?.vote?.selectedOptions || []
+      for (const optName of selected) {
+        const hit = result.find(r => r.name === optName)
+        if (hit && voter && !hit.voters.includes(voter)) hit.voters.push(voter)
+      }
+    }
+  }
+  return result
+}
+
+// Augment zapo-js proto with lightweight fromObject/create helpers expected by legacy plugins
+function ensureFromObject(target) {
+  if (target && (typeof target === 'object' || typeof target === 'function') && typeof target.fromObject !== 'function') {
+    target.fromObject = (obj) => (obj && typeof obj === 'object' ? { ...obj } : {})
+  }
+}
+
+export const proto = rawProto
+if (proto) {
+  ensureFromObject(proto.WebMessageInfo)
+  ensureFromObject(proto.Message)
+  ensureFromObject(proto.Message?.StickerMessage)
+  ensureFromObject(proto.Message?.AudioMessage)
+  ensureFromObject(proto.Message?.FutureProofMessage)
+  ensureFromObject(proto.Message?.ImageMessage)
+  ensureFromObject(proto.Message?.VideoMessage)
+  ensureFromObject(proto.Message?.DocumentMessage)
+  ensureFromObject(proto.Message?.ExtendedTextMessage)
+  ensureFromObject(proto.Message?.InteractiveMessage)
+  ensureFromObject(proto.Message?.ButtonsMessage)
+  ensureFromObject(proto.Message?.ListMessage)
+}
+export const WAProto = proto
+
+export const WAMessageStubType = proto?.WebMessageInfo?.StubType || {}
+
+export const DisconnectReason = {
+  connectionClosed: 428,
+  connectionLost: 408,
+  connectionReplaced: 440,
+  timedOut: 408,
+  loggedOut: 401,
+  badSession: 500,
+  restartRequired: 515,
+  multideviceMismatch: 411,
+  forbidden: 403,
+  unavailableService: 503
+}
+
+export const MessageType = {}
+export const Mimetype = {}
+
+export const delay = zapoDelay
+
+export function generateMessageID(prefix = '3EB0') {
+  return prefix + crypto.randomBytes(8).toString('hex').toUpperCase()
+}
+export const generateMessageIDV2 = generateMessageID
+
+export function jidDecode(jid) {
+  if (!jid || typeof jid !== 'string' || !jid.includes('@')) return undefined
+  try {
+    const parsed = parseJidFull(jid)
+    return {
+      user: parsed.address.user,
+      server: parsed.address.server,
+      device: parsed.address.device || undefined
+    }
+  } catch {
+    const [left, server] = jid.split('@')
+    if (!left || !server) return undefined
+    const [user, dev] = left.split(':')
+    return {
+      user,
+      server,
+      device: dev ? Number(dev) : undefined
+    }
+  }
+}
+
+export function jidNormalizedUser(jid) {
+  if (!jid || typeof jid !== 'string') return ''
+  try {
+    return toUserJid(jid)
+  } catch {
+    return jid.replace(/:\d+@/, '@')
+  }
+}
+
+export function areJidsSameUser(jid1, jid2) {
+  if (!jid1 || !jid2) return false
+  try {
+    const a = splitJid(jidNormalizedUser(String(jid1)))
+    const b = splitJid(jidNormalizedUser(String(jid2)))
+    return a.user === b.user
+  } catch {
+    return jidNormalizedUser(String(jid1)).split('@')[0] === jidNormalizedUser(String(jid2)).split('@')[0]
+  }
+}
+
+export function getDevice(id) {
+  if (!id || typeof id !== 'string') return 'unknown'
+  if (/^3A.{18}$/.test(id)) return 'ios'
+  if (/^3EB0.{14,}$/.test(id)) return 'web'
+  if (/^[0-9A-F]{32}$/.test(id)) return 'android'
+  if (id.startsWith('3EB0')) return 'web'
+  return 'android'
+}
+
+export function getContentType(message) {
+  if (!message || typeof message !== 'object') return undefined
+  return zapoGetContentType(message) || Object.keys(message).find(k => k !== 'messageContextInfo' && k !== 'senderKeyDistributionMessage')
+}
+
+export function normalizeMessageContent(message) {
+  if (!message || typeof message !== 'object') return undefined
+  try {
+    return unwrapMessage(message) || message
+  } catch {
+    return message
+  }
+}
+
+export const extractMessageContent = normalizeMessageContent
+
+export async function toBuffer(stream) {
+  if (!stream) return Buffer.alloc(0)
+  if (Buffer.isBuffer(stream)) return stream
+  if (stream instanceof Uint8Array) return Buffer.from(stream.buffer, stream.byteOffset, stream.byteLength)
+  const chunks = []
+  for await (const chunk of stream) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+  }
+  return Buffer.concat(chunks)
+}
+
+export async function encryptedStream(inputStream, mediaType = 'sticker', options = {}) {
+  const mediaKey = options.mediaKey || await WaMediaCrypto.generateMediaKey()
+  const readable = inputStream instanceof Readable ? inputStream : Readable.from(inputStream)
+  const result = await WaMediaCrypto.encryptReadable(mediaType, mediaKey, readable, options)
+  const metaPromise = result.metadata
+  return {
+    mediaKey: Buffer.from(mediaKey),
+    cipherstream: result.encrypted,
+    get fileEncSha256() {
+      return Buffer.alloc(32)
+    },
+    metadata: metaPromise,
+    async resolveHashes() {
+      const meta = await metaPromise
+      return {
+        fileEncSha256: Buffer.from(meta.fileEncSha256 || []),
+        fileSha256: Buffer.from(meta.fileSha256 || []),
+        fileLength: meta.fileLength
+      }
+    }
+  }
+}
+
+function inferMediaTypeFromObject(obj) {
+  if (!obj || typeof obj !== 'object') return null
+  if (obj.imageMessage) return 'image'
+  if (obj.videoMessage) return obj.videoMessage.gifPlayback ? 'gif' : 'video'
+  if (obj.ptvMessage) return 'ptv'
+  if (obj.audioMessage) return obj.audioMessage.ptt ? 'ptt' : 'audio'
+  if (obj.stickerMessage) return 'sticker'
+  if (obj.documentMessage) return 'document'
+  return null
+}
+
+function wrapSingleMediaNode(mediaObj, mediaType) {
+  if (!mediaObj) return null
+  if (mediaObj.imageMessage || mediaObj.videoMessage || mediaObj.audioMessage || mediaObj.stickerMessage || mediaObj.documentMessage || mediaObj.ptvMessage) {
+    return mediaObj
+  }
+  const keyMap = {
+    image: 'imageMessage',
+    video: 'videoMessage',
+    gif: 'videoMessage',
+    ptv: 'videoMessage',
+    audio: 'audioMessage',
+    ptt: 'audioMessage',
+    sticker: 'stickerMessage',
+    document: 'documentMessage'
+  }
+  const k = keyMap[mediaType]
+  return k ? { [k]: mediaObj } : null
+}
+
+function ensureUint8(val) {
+  if (!val) return undefined
+  if (val instanceof Uint8Array && !Buffer.isBuffer(val)) return val
+  if (Buffer.isBuffer(val)) return new Uint8Array(val.buffer, val.byteOffset, val.byteLength)
+  if (typeof val === 'string') return new Uint8Array(Buffer.from(val, 'base64'))
+  return val
+}
+
+function normalizeMediaProtoFields(msgObj) {
+  if (!msgObj || typeof msgObj !== 'object') return msgObj
+  const copy = { ...msgObj }
+  for (const field of ['mediaKey', 'fileSha256', 'fileEncSha256']) {
+    if (copy[field] && typeof copy[field] === 'string') {
+      copy[field] = ensureUint8(copy[field])
+    } else if (Buffer.isBuffer(copy[field])) {
+      copy[field] = ensureUint8(copy[field])
+    }
+  }
+  return copy
+}
+
+export async function downloadContentFromMessage(mediaMessage, mediaType, options = {}) {
+  const normalized = normalizeMediaProtoFields(mediaMessage)
+  const wrapped = wrapSingleMediaNode(normalized, mediaType)
+  if (!wrapped) throw new Error(`Unsupported media type: ${mediaType}`)
+  return await zapoDownloadMediaMessage(wrapped, {
+    maxBytes: options.maxBytes,
+    timeoutMs: options.timeoutMs,
+    signal: options.signal
+  })
+}
+
+export async function downloadMediaMessage(message, type = 'buffer', options = {}, ctx = {}) {
+  const msgObj = message?.message ? normalizeMessageContent(message.message) : normalizeMessageContent(message)
+  if (!msgObj) throw new Error('Message has no downloadable content')
+  const detected = inferMediaTypeFromObject(msgObj)
+  let targetMsg = msgObj
+  if (detected) {
+    const keyMap = {
+      image: 'imageMessage',
+      video: 'videoMessage',
+      gif: 'videoMessage',
+      ptv: 'ptvMessage',
+      audio: 'audioMessage',
+      ptt: 'audioMessage',
+      sticker: 'stickerMessage',
+      document: 'documentMessage'
+    }
+    const key = keyMap[detected]
+    if (key && msgObj[key]) {
+      targetMsg = { [key]: normalizeMediaProtoFields(msgObj[key]) }
+    }
+  }
+
+  const stream = await zapoDownloadMediaMessage(targetMsg, options)
+  if (type === 'stream') return stream
+  return await toBuffer(stream)
+}
+
+async function resolveMediaInput(input) {
+  if (input === null || input === undefined) return null
+  if (Buffer.isBuffer(input)) return input
+  if (input instanceof Uint8Array) return Buffer.from(input.buffer, input.byteOffset, input.byteLength)
+  if (input instanceof ArrayBuffer) return Buffer.from(input)
+  if (input instanceof Readable) return input
+  if (typeof input === 'object' && typeof input.url === 'string') {
+    const urlStr = input.url
+    if (/^https?:\/\//i.test(urlStr)) {
+      const res = await fetch(urlStr)
+      if (!res.ok) throw new Error(`Failed to fetch media URL (${res.status}): ${urlStr}`)
+      return Buffer.from(await res.arrayBuffer())
+    }
+    if (urlStr.startsWith('file://')) {
+      return await fs.promises.readFile(new URL(urlStr))
+    }
+    return await fs.promises.readFile(urlStr)
+  }
+  if (typeof input === 'object' && input.url instanceof URL) {
+    if (input.url.protocol === 'file:') return await fs.promises.readFile(input.url)
+    const res = await fetch(input.url.toString())
+    if (!res.ok) throw new Error(`Failed to fetch media URL (${res.status}): ${input.url}`)
+    return Buffer.from(await res.arrayBuffer())
+  }
+  if (typeof input === 'object' && input.stream) {
+    return await toBuffer(input.stream)
+  }
+  if (typeof input === 'string') {
+    if (/^https?:\/\//i.test(input)) {
+      const res = await fetch(input)
+      if (!res.ok) throw new Error(`Failed to fetch media URL (${res.status}): ${input}`)
+      return Buffer.from(await res.arrayBuffer())
+    }
+    if (input.startsWith('data:')) {
+      const base64 = input.split(',')[1] || ''
+      return Buffer.from(base64, 'base64')
+    }
+    return await fs.promises.readFile(input)
+  }
+  return input
+}
+
+export async function prepareWAMessageMedia(message, options = {}) {
+  const uploadFn = options.upload
+  if (typeof uploadFn !== 'function') {
+    throw new Error('prepareWAMessageMedia requires options.upload')
+  }
+
+  let mediaType = null
+  let protoKey = null
+  let rawMedia = null
+  let defaultMime = 'application/octet-stream'
+
+  if (message.image) {
+    mediaType = 'image'
+    protoKey = 'imageMessage'
+    rawMedia = message.image
+    defaultMime = message.mimetype || 'image/jpeg'
+  } else if (message.video) {
+    mediaType = message.gifPlayback ? 'gif' : (message.ptv ? 'ptv' : 'video')
+    protoKey = message.ptv ? 'ptvMessage' : 'videoMessage'
+    rawMedia = message.video
+    defaultMime = message.mimetype || 'video/mp4'
+  } else if (message.audio) {
+    mediaType = message.ptt ? 'ptt' : 'audio'
+    protoKey = 'audioMessage'
+    rawMedia = message.audio
+    defaultMime = message.mimetype || (message.ptt ? 'audio/ogg; codecs=opus' : 'audio/mpeg')
+  } else if (message.sticker) {
+    mediaType = 'sticker'
+    protoKey = 'stickerMessage'
+    rawMedia = message.sticker
+    defaultMime = message.mimetype || 'image/webp'
+  } else if (message.document) {
+    mediaType = 'document'
+    protoKey = 'documentMessage'
+    rawMedia = message.document
+    defaultMime = message.mimetype || 'application/octet-stream'
+  } else {
+    throw new Error('Unsupported media payload in prepareWAMessageMedia')
+  }
+
+  const resolved = await resolveMediaInput(rawMedia)
+  const uploaded = await uploadFn(resolved, {
+    mediaType: mediaType === 'gif' ? 'video' : (mediaType === 'ptt' ? 'audio' : mediaType),
+    mimetype: defaultMime
+  })
+
+  const msgNode = {
+    url: uploaded.url || uploaded.mediaUrl,
+    directPath: uploaded.directPath,
+    mediaKey: ensureUint8(uploaded.mediaKey),
+    fileSha256: ensureUint8(uploaded.fileSha256),
+    fileEncSha256: ensureUint8(uploaded.fileEncSha256),
+    fileLength: uploaded.fileLength,
+    mediaKeyTimestamp: uploaded.mediaKeyTimestamp || Math.floor(Date.now() / 1000),
+    mimetype: uploaded.mimetype || defaultMime
+  }
+
+  if (message.caption) msgNode.caption = message.caption
+  if (message.fileName) msgNode.fileName = message.fileName
+  if (message.ptt !== undefined) msgNode.ptt = Boolean(message.ptt)
+  if (message.seconds !== undefined) msgNode.seconds = Number(message.seconds)
+  if (message.gifPlayback !== undefined) msgNode.gifPlayback = Boolean(message.gifPlayback)
+  if (message.jpegThumbnail) msgNode.jpegThumbnail = ensureUint8(message.jpegThumbnail)
+  if (message.isAnimated !== undefined) msgNode.isAnimated = Boolean(message.isAnimated)
+  if (message.isLottie !== undefined) msgNode.isLottie = Boolean(message.isLottie)
+  if (message.contextInfo) msgNode.contextInfo = message.contextInfo
+
+  return { [protoKey]: msgNode }
+}
+
+export async function generateWAMessageContent(content, options = {}) {
+  if (!content || typeof content !== 'object') return {}
+  if (typeof content.text === 'string') {
+    const ext = { text: content.text }
+    if (options.backgroundColor) ext.backgroundArgb = options.backgroundColor
+    if (content.mentions || content.contextInfo) {
+      ext.contextInfo = {
+        ...(content.contextInfo || {}),
+        ...(content.mentions ? { mentionedJid: content.mentions } : {})
+      }
+    }
+    return { extendedTextMessage: ext }
+  }
+  if (content.image || content.video || content.audio || content.sticker || content.document) {
+    return await prepareWAMessageMedia(content, options)
+  }
+  if (content.location) {
+    return { locationMessage: content.location }
+  }
+  if (content.contacts) {
+    const list = content.contacts.contacts || []
+    if (list.length === 1) {
+      return {
+        contactMessage: {
+          displayName: content.contacts.displayName || list[0].displayName || 'Contact',
+          vcard: list[0].vcard
+        }
+      }
+    }
+    return {
+      contactsArrayMessage: {
+        displayName: content.contacts.displayName || 'Contacts',
+        contacts: list
+      }
+    }
+  }
+  return { ...content }
+}
+
+export function generateForwardMessageContent(message, forceForward = false) {
+  let content = message?.message || message
+  if (!content || typeof content !== 'object') return {}
+  content = JSON.parse(JSON.stringify(content, (_k, v) => {
+    if (v && v.type === 'Buffer' && Array.isArray(v.data)) return { __buf: Buffer.from(v.data).toString('base64') }
+    if (v instanceof Uint8Array) return { __buf: Buffer.from(v).toString('base64') }
+    return v
+  }), (_k, v) => {
+    if (v && typeof v === 'object' && typeof v.__buf === 'string') return new Uint8Array(Buffer.from(v.__buf, 'base64'))
+    return v
+  })
+  const mtype = getContentType(content)
+  if (!mtype || !content[mtype]) return content
+  const inner = content[mtype]
+  const score = Number(inner?.contextInfo?.forwardingScore || 0)
+  if (forceForward || score > 0) {
+    inner.contextInfo = {
+      ...(inner.contextInfo || {}),
+      isForwarded: true,
+      forwardingScore: Math.max(1, score + (forceForward ? 1 : 0))
+    }
+  }
+  return content
+}
+
+export function generateWAMessageFromContent(jid, message, options = {}) {
+  const id = options.messageId || generateMessageID()
+  const timestamp = options.timestamp
+    ? Math.floor((options.timestamp instanceof Date ? options.timestamp.getTime() : Number(options.timestamp)) / 1000)
+    : Math.floor(Date.now() / 1000)
+
+  const cloned = message && typeof message === 'object' ? { ...message } : {}
+  const mtype = getContentType(cloned)
+  if (mtype && cloned[mtype] && typeof cloned[mtype] === 'object' && options.quoted) {
+    const q = options.quoted
+    const qKey = q.key || {}
+    const quotedParticipant = qKey.participant || q.participant || q.sender || (qKey.fromMe ? options.userJid : qKey.remoteJid)
+    const quotedMsg = q.message || (q.text ? { conversation: q.text } : undefined)
+    cloned[mtype] = {
+      ...cloned[mtype],
+      contextInfo: {
+        ...(cloned[mtype].contextInfo || {}),
+        ...(qKey.id ? { stanzaId: qKey.id } : {}),
+        ...(quotedParticipant ? { participant: quotedParticipant } : {}),
+        ...(quotedMsg ? { quotedMessage: quotedMsg } : {})
+      }
+    }
+  }
+
+  return {
+    key: {
+      remoteJid: jid,
+      fromMe: true,
+      id,
+      ...(options.participant ? { participant: options.participant } : {})
+    },
+    message: cloned,
+    messageTimestamp: timestamp,
+    status: 1
+  }
+}
+
+export async function generateWAMessage(jid, content, options = {}) {
+  const msgContent = await generateWAMessageContent(content, options)
+  return generateWAMessageFromContent(jid, msgContent, options)
+}
+
+export function makeCacheableSignalKeyStore(keys) {
+  return keys
+}
+
+export async function fetchLatestBaileysVersion() {
+  try {
+    const latest = await fetchLatestWaWebVersion()
+    return {
+      version: Array.isArray(latest.parts) ? [...latest.parts] : [2, 3000, 1055156383],
+      isLatest: true
+    }
+  } catch {
+    const parts = String(WA_VERSION || '2.3000.1055156383').split('.').map(Number)
+    return {
+      version: parts.length === 3 && parts.every(n => !Number.isNaN(n)) ? parts : [2, 3000, 1055156383],
+      isLatest: false
+    }
+  }
+}
+
+let _sharedZapoStore = null
+let _sharedSessionDir = './sessions'
+const _authStateStoreMap = new WeakMap()
+
+export async function useMultiFileAuthState(sessionDir = './sessions') {
+  _sharedSessionDir = sessionDir
+  const zapoStore = createZapoStore(sessionDir)
+  _sharedZapoStore = zapoStore
+
+  const existingCreds = zapoStore.getCredentials('default')
+  const creds = {
+    registered: Boolean(existingCreds?.meJid),
+    me: existingCreds?.meJid
+      ? {
+          id: jidNormalizedUser(existingCreds.meJid),
+          lid: existingCreds.meLid ? jidNormalizedUser(existingCreds.meLid) : undefined,
+          name: existingCreds.pushName || existingCreds.name || ''
+        }
+      : undefined
+  }
+
+  const state = {
+    creds,
+    keys: {
+      get: async () => ({}),
+      set: async () => {}
+    }
+  }
+  _authStateStoreMap.set(state, zapoStore)
+
+  return {
+    state,
+    saveCreds: async () => {
+      await zapoStore.flush('default').catch(() => {})
+    },
+    zapoStore
+  }
+}
+
+function mapGroupMetadataToBaileys(meta) {
+  if (!meta) return null
+  const participants = (meta.participants || []).map((p) => {
+    const isSuper = Boolean(p.isSuperAdmin || p.type === 'superadmin')
+    const isAdmin = Boolean(isSuper || p.isAdmin || p.type === 'admin')
+    const pnJid = p.phoneNumber || (p.jid && p.jid.endsWith('@s.whatsapp.net') ? p.jid : undefined)
+    const lidJid = p.lid || (p.jid && p.jid.endsWith('@lid') ? p.jid : undefined)
+    const primary = pnJid || p.jid || lidJid || ''
+    return {
+      id: primary,
+      jid: pnJid || p.jid || primary,
+      lid: lidJid || null,
+      phoneNumber: pnJid || undefined,
+      username: p.username || undefined,
+      displayName: p.displayName || undefined,
+      admin: isSuper ? 'superadmin' : (isAdmin ? 'admin' : null)
+    }
+  })
+
+  return {
+    id: meta.jid,
+    subject: meta.subject || '',
+    subjectOwner: meta.subjectOwner || undefined,
+    subjectTime: meta.subjectTime || undefined,
+    owner: meta.owner || undefined,
+    ownerPn: meta.ownerPhoneNumber || undefined,
+    creation: meta.creation || undefined,
+    desc: meta.desc || '',
+    descId: meta.descId || undefined,
+    descOwner: meta.descOwner || undefined,
+    descTime: meta.descTime || undefined,
+    restrict: Boolean(meta.restrict),
+    announce: Boolean(meta.announce),
+    ephemeralDuration: meta.ephemeral || undefined,
+    size: meta.size ?? participants.length,
+    addressingMode: meta.addressingMode || undefined,
+    joinApprovalMode: Boolean(meta.membershipApprovalEnabled),
+    memberAddMode: meta.memberAddMode === 'all_member_add',
+    linkedParent: meta.linkedParentJid || undefined,
+    isCommunity: Boolean(meta.isParentGroup),
+    isCommunityAnnounce: Boolean(meta.defaultSubgroup && meta.linkedParentJid),
+    participants
+  }
+}
+
+function mapDisconnectCode(reason, code, isLogout) {
+  if (isLogout) return DisconnectReason.loggedOut
+  if (reason === WA_DISCONNECT_REASONS.STREAM_ERROR_REPLACED) return DisconnectReason.connectionReplaced
+  if (reason === WA_DISCONNECT_REASONS.FAILURE_NOT_AUTHORIZED || reason === WA_DISCONNECT_REASONS.STREAM_ERROR_DEVICE_REMOVED) {
+    return DisconnectReason.loggedOut
+  }
+  if (reason === WA_DISCONNECT_REASONS.FAILURE_BANNED || reason === WA_DISCONNECT_REASONS.FAILURE_LOCKED) {
+    return DisconnectReason.forbidden
+  }
+  if (reason === WA_DISCONNECT_REASONS.FAILURE_SERVICE_UNAVAILABLE) return DisconnectReason.unavailableService
+  if (typeof code === 'number') return code
+  return DisconnectReason.connectionClosed
+}
+
+function buildQuoteOption(quoted) {
+  if (!quoted) return undefined
+  if (quoted.key && quoted.key.id) {
+    return {
+      key: {
+        remoteJid: quoted.key.remoteJid || quoted.chat || '',
+        id: quoted.key.id,
+        fromMe: Boolean(quoted.key.fromMe),
+        ...(quoted.key.participant ? { participant: quoted.key.participant } : {})
+      },
+      message: quoted.message
+    }
+  }
+  return undefined
+}
+
+function buildContextInfoFromOptions(content, options) {
+  const ctx = {}
+  const srcCtx = content?.contextInfo || options?.contextInfo
+  if (srcCtx && typeof srcCtx === 'object') {
+    if (srcCtx.stanzaId) ctx.quotedMessageId = srcCtx.stanzaId
+    if (srcCtx.participant) ctx.quotedParticipant = srcCtx.participant
+    if (srcCtx.remoteJid) ctx.quotedRemoteJid = srcCtx.remoteJid
+    if (srcCtx.quotedMessage) ctx.quotedMessage = srcCtx.quotedMessage
+    if (srcCtx.isForwarded) ctx.isForwarded = Boolean(srcCtx.isForwarded)
+    if (srcCtx.forwardingScore) ctx.forwardingScore = Number(srcCtx.forwardingScore)
+    if (Array.isArray(srcCtx.mentionedJid)) ctx.mentionedJids = srcCtx.mentionedJid
+    if (Array.isArray(srcCtx.mentionedJids)) ctx.mentionedJids = srcCtx.mentionedJids
+    if (srcCtx.expiration) ctx.expirationSeconds = Number(srcCtx.expiration)
+    ctx.raw = srcCtx
+  }
+  if (Array.isArray(content?.mentions) && content.mentions.length) {
+    ctx.mentionedJids = content.mentions
+  }
+  return Object.keys(ctx).length ? ctx : undefined
+}
+
+function buildStubMessageFromGroupEvent(event) {
+  const action = event.action
+  const groupJid = event.groupJid || event.chatJid
+  const authorJid = event.authorJid
+  if (!groupJid) return null
+
+  const pJids = (event.participants || []).map(p => p.phoneJid || p.jid || p.lidJid).filter(Boolean)
+  let stubType = null
+  let stubParams = []
+
+  if (action === 'add' || action === 'invite') {
+    stubType = WAMessageStubType.GROUP_PARTICIPANT_ADD
+    stubParams = pJids
+  } else if (action === 'remove') {
+    stubType = WAMessageStubType.GROUP_PARTICIPANT_REMOVE
+    stubParams = pJids
+  } else if (action === 'promote') {
+    stubType = WAMessageStubType.GROUP_PARTICIPANT_PROMOTE
+    stubParams = pJids
+  } else if (action === 'demote') {
+    stubType = WAMessageStubType.GROUP_PARTICIPANT_DEMOTE
+    stubParams = pJids
+  } else if (action === 'subject' && event.subject) {
+    stubType = WAMessageStubType.GROUP_CHANGE_SUBJECT
+    stubParams = [event.subject]
+  } else if (action === 'description') {
+    stubType = WAMessageStubType.GROUP_CHANGE_DESCRIPTION
+    stubParams = [event.description || '']
+  } else if (action === 'announce') {
+    stubType = WAMessageStubType.GROUP_CHANGE_ANNOUNCE
+    stubParams = [event.enabled ? 'on' : 'off']
+  } else if (action === 'restrict') {
+    stubType = WAMessageStubType.GROUP_CHANGE_RESTRICT
+    stubParams = [event.enabled ? 'on' : 'off']
+  } else if (action === 'revoke_invite') {
+    stubType = WAMessageStubType.GROUP_CHANGE_INVITE_LINK
+    stubParams = [event.code || '']
+  }
+
+  return { groupJid, authorJid, stubType, stubParams, pJids }
+}
+
+/**
+ * Baileys-compatible WASocket facade built directly on top of zapo-js WaClient.
+ * Keeps existing handler.js and all 200+ plugins working unchanged.
+ */
+export function makeWASocket(connectionOptions = {}) {
+  const authMappedStore = connectionOptions.auth ? _authStateStoreMap.get(connectionOptions.auth) : null
+  const zapoStore = connectionOptions.zapoStore || authMappedStore || _sharedZapoStore || createZapoStore(_sharedSessionDir)
+  const sessionId = connectionOptions.sessionId || 'default'
+
+  const versionStr = Array.isArray(connectionOptions.version)
+    ? connectionOptions.version.join('.')
+    : (typeof connectionOptions.version === 'string' ? connectionOptions.version : undefined)
+
+  const client = new WaClient(
+    {
+      store: zapoStore.store,
+      sessionId,
+      version: versionStr,
+      connectTimeoutMs: connectionOptions.connectTimeoutMs || 60000,
+      markOnlineOnConnect: connectionOptions.markOnlineOnConnect ?? true,
+      recoverFromClientTooOld: true,
+      history: { enabled: Boolean(connectionOptions.syncFullHistory) }
+    },
+    createNoopLogger()
+  )
+
+  const ev = new EventEmitter()
+  ev.setMaxListeners(100)
+  const wsEmitter = new EventEmitter()
+  wsEmitter.setMaxListeners(100)
+
+  const lidMappings = zapoStore.getLidMappings()
+  const lidMappingCache = new Map()
+  for (const [lid, pn] of Object.entries(lidMappings)) {
+    const lDigits = String(lid).replace(/@.+$/, '').replace(/:\d+$/, '')
+    const pDigits = String(pn).replace(/@.+$/, '').replace(/:\d+$/, '')
+    if (lDigits && pDigits) {
+      lidMappingCache.set(`lid:${lDigits}`, pDigits)
+      lidMappingCache.set(`pn:${pDigits}`, lDigits)
+    }
+  }
+
+  function rememberLidPair(lid, pn) {
+    if (!lid || !pn) return
+    const cleanLid = jidNormalizedUser(String(lid))
+    const cleanPn = jidNormalizedUser(String(pn))
+    if (!cleanLid.endsWith('@lid') || !cleanPn.endsWith('@s.whatsapp.net')) return
+    const lDigits = cleanLid.split('@')[0]
+    const pDigits = cleanPn.split('@')[0]
+    lidMappingCache.set(`lid:${lDigits}`, pDigits)
+    lidMappingCache.set(`pn:${pDigits}`, lDigits)
+    zapoStore.storeLidMapping(cleanLid, cleanPn)
+    if (!sock.isLid) sock.isLid = {}
+    if (!sock._pnToLid) sock._pnToLid = {}
+    sock.isLid[cleanLid] = cleanPn
+    sock._pnToLid[cleanPn] = cleanLid
+  }
+
+  const authCreds = connectionOptions.auth?.creds || { registered: false, me: undefined }
+
+  function syncIdentityFromClient() {
+    const creds = client.getCredentials() || zapoStore.getCredentials(sessionId)
+    if (!creds) return
+    const meJid = creds.meJid ? jidNormalizedUser(creds.meJid) : undefined
+    const meLid = creds.meLid ? jidNormalizedUser(creds.meLid) : undefined
+    const pushName = creds.pushName || creds.name || authCreds.me?.name || ''
+    if (meJid) {
+      authCreds.registered = true
+      authCreds.me = {
+        id: meJid,
+        ...(meLid ? { lid: meLid } : {}),
+        name: pushName
+      }
+      sock.user = {
+        id: meJid,
+        jid: meJid,
+        ...(meLid ? { lid: meLid } : {}),
+        name: pushName
+      }
+      if (meLid) rememberLidPair(meLid, meJid)
+    }
+  }
+
+  syncIdentityFromClient()
+
+  let wsReadyState = 0 // 0=CONNECTING, 1=OPEN, 3=CLOSED
+
+  const wsShim = {
+    get readyState() { return wsReadyState },
+    on: (...args) => wsEmitter.on(...args),
+    off: (...args) => wsEmitter.off(...args),
+    once: (...args) => wsEmitter.once(...args),
+    removeListener: (...args) => wsEmitter.removeListener(...args),
+    close: () => {
+      wsReadyState = 3
+      client.disconnect().catch(() => {})
+    }
+  }
+
+  const sock = {
+    zapo: client,
+    _zapo: client,
+    ev,
+    ws: wsShim,
+    authState: {
+      creds: authCreds,
+      keys: connectionOptions.auth?.keys || { get: async () => ({}), set: async () => {} }
+    },
+    user: authCreds.me ? { ...authCreds.me, jid: authCreds.me.id } : undefined,
+    isLid: { ...lidMappings },
+    _pnToLid: Object.fromEntries(Object.entries(lidMappings).map(([l, p]) => [p, l])),
+    signalRepository: {
+      lidMapping: {
+        mappingCache: lidMappingCache,
+        async getPNForLID(lid) {
+          const clean = jidNormalizedUser(String(lid || ''))
+          const digits = clean.split('@')[0]
+          const hit = lidMappingCache.get(`lid:${digits}`)
+          return hit ? `${hit}@s.whatsapp.net` : (lidMappings[clean] || null)
+        },
+        async getPNsForLIDs(lids = []) {
+          const out = []
+          for (const lid of lids) {
+            const clean = jidNormalizedUser(String(lid || ''))
+            const pn = await this.getPNForLID(clean)
+            if (pn) out.push({ lid: clean, pn })
+          }
+          return out
+        },
+        async storeLIDPNMappings(pairs = []) {
+          for (const p of pairs) {
+            if (p?.lid && p?.pn) rememberLidPair(p.lid, p.pn)
+          }
+        }
+      }
+    },
+
+    async query(node, timeoutMs) {
+      return await client.lowlevel.query(node, timeoutMs)
+    },
+
+    async sendNode(node) {
+      return await client.lowlevel.sendNode(node)
+    },
+
+    async waUploadToServer(mediaSource, opts = {}) {
+      const resolved = await resolveMediaInput(mediaSource)
+      const rawType = opts.mediaType || 'image'
+      const validTypes = ['image', 'video', 'audio', 'document', 'sticker', 'ptv', 'gif', 'ptt']
+      const uploadType = validTypes.includes(rawType) ? rawType : 'document'
+      const result = await client.message.upload(resolved, {
+        type: uploadType,
+        mimetype: opts.mimetype,
+        mediaKey: opts.mediaKey ? ensureUint8(opts.mediaKey) : undefined,
+        timeoutMs: opts.timeoutMs
+      })
+      return {
+        ...result,
+        mediaUrl: result.url
+      }
+    },
+
+    async relayMessage(jid, message, options = {}) {
+      const to = normalizeRecipientJid(String(jid || ''))
+      const res = await client.message.send(to, message, {
+        ...(options.messageId ? { id: options.messageId } : {}),
+        ...(options.additionalAttributes ? { additionalAttributes: options.additionalAttributes } : {}),
+        ...(Array.isArray(options.additionalNodes) && options.additionalNodes.length
+          ? { customNodes: options.additionalNodes }
+          : {})
+      })
+      return res?.id || options.messageId || generateMessageID()
+    },
+
+    async sendMessage(jid, content, options = {}) {
+      const to = normalizeRecipientJid(String(jid || ''))
+      const quote = buildQuoteOption(options.quoted)
+      const contextInfo = buildContextInfoFromOptions(content, options)
+      const sendOpts = {
+        ...(options.messageId ? { id: options.messageId } : {}),
+        ...(quote ? { quote } : {}),
+        ...(contextInfo ? { contextInfo } : {}),
+        ...(Array.isArray(content?.mentions) && content.mentions.length ? { mentions: content.mentions } : {}),
+        ...(content?.viewOnce ? { viewOnce: true } : {}),
+        ...(options.ephemeralExpiration !== undefined ? { expirationSeconds: Number(options.ephemeralExpiration) } : {})
+      }
+
+      let zapoContent = null
+      let syntheticMessage = null
+
+      if (content && typeof content === 'object') {
+        if (content.react) {
+          const targetKey = content.react.key || options.quoted?.key
+          zapoContent = {
+            type: 'reaction',
+            emoji: String(content.react.text || ''),
+            target: {
+              remoteJid: targetKey?.remoteJid || to,
+              id: targetKey?.id || '',
+              fromMe: Boolean(targetKey?.fromMe),
+              ...(targetKey?.participant ? { participant: targetKey.participant } : {})
+            }
+          }
+          syntheticMessage = { reactionMessage: { text: content.react.text || '', key: targetKey } }
+        } else if (content.delete) {
+          const delKey = content.delete
+          zapoContent = {
+            type: 'revoke',
+            target: {
+              remoteJid: delKey.remoteJid || to,
+              id: delKey.id,
+              fromMe: Boolean(delKey.fromMe),
+              ...(delKey.participant ? { participant: delKey.participant } : {})
+            }
+          }
+          syntheticMessage = { protocolMessage: { key: delKey, type: 0 } }
+        } else if (content.edit) {
+          sendOpts.editKey = {
+            id: content.edit.id,
+            ...(content.edit.participant ? { participant: content.edit.participant } : {})
+          }
+          zapoContent = {
+            type: 'text',
+            text: String(content.text || '')
+          }
+          syntheticMessage = { conversation: String(content.text || '') }
+        } else if (content.forward) {
+          const fwd = generateForwardMessageContent(content.forward, true)
+          zapoContent = fwd
+          syntheticMessage = fwd
+        } else if (content.poll) {
+          zapoContent = {
+            type: 'poll',
+            name: String(content.poll.name || ''),
+            options: Array.isArray(content.poll.values) ? content.poll.values.map(String) : [],
+            selectableCount: Number(content.poll.selectableCount || 1)
+          }
+          syntheticMessage = {
+            pollCreationMessage: {
+              name: zapoContent.name,
+              options: zapoContent.options.map(optionName => ({ optionName })),
+              selectableOptionsCount: zapoContent.selectableCount
+            }
+          }
+        } else if (content.image !== undefined) {
+          const media = await resolveMediaInput(content.image)
+          zapoContent = {
+            type: 'image',
+            media,
+            mimetype: content.mimetype || 'image/jpeg',
+            ...(content.caption !== undefined ? { caption: String(content.caption) } : {}),
+            ...(content.jpegThumbnail ? { jpegThumbnail: ensureUint8(content.jpegThumbnail) } : {}),
+            ...(contextInfo ? { contextInfo } : {})
+          }
+          syntheticMessage = { imageMessage: { caption: content.caption || '', mimetype: zapoContent.mimetype } }
+        } else if (content.video !== undefined) {
+          const media = await resolveMediaInput(content.video)
+          zapoContent = {
+            type: content.ptv ? 'ptv' : 'video',
+            media,
+            mimetype: content.mimetype || 'video/mp4',
+            ...(content.caption !== undefined ? { caption: String(content.caption) } : {}),
+            ...(content.gifPlayback ? { gifPlayback: true } : {}),
+            ...(content.jpegThumbnail ? { jpegThumbnail: ensureUint8(content.jpegThumbnail) } : {}),
+            ...(contextInfo ? { contextInfo } : {})
+          }
+          syntheticMessage = { videoMessage: { caption: content.caption || '', mimetype: zapoContent.mimetype } }
+        } else if (content.audio !== undefined) {
+          const media = await resolveMediaInput(content.audio)
+          zapoContent = {
+            type: 'audio',
+            media,
+            mimetype: content.mimetype || (content.ptt ? 'audio/ogg; codecs=opus' : 'audio/mpeg'),
+            ptt: Boolean(content.ptt),
+            ...(content.seconds !== undefined ? { seconds: Number(content.seconds) } : {}),
+            ...(contextInfo ? { contextInfo } : {})
+          }
+          syntheticMessage = { audioMessage: { mimetype: zapoContent.mimetype, ptt: Boolean(content.ptt) } }
+        } else if (content.sticker !== undefined) {
+          const media = await resolveMediaInput(content.sticker)
+          zapoContent = {
+            type: 'sticker',
+            media,
+            mimetype: content.mimetype || 'image/webp',
+            ...(content.isAnimated !== undefined ? { isAnimated: Boolean(content.isAnimated) } : {}),
+            ...(contextInfo ? { contextInfo } : {})
+          }
+          syntheticMessage = { stickerMessage: { mimetype: 'image/webp' } }
+        } else if (content.document !== undefined) {
+          const media = await resolveMediaInput(content.document)
+          zapoContent = {
+            type: 'document',
+            media,
+            mimetype: content.mimetype || 'application/octet-stream',
+            fileName: content.fileName || 'file',
+            ...(content.caption !== undefined ? { caption: String(content.caption) } : {}),
+            ...(content.jpegThumbnail ? { jpegThumbnail: ensureUint8(content.jpegThumbnail) } : {}),
+            ...(contextInfo ? { contextInfo } : {})
+          }
+          syntheticMessage = { documentMessage: { fileName: zapoContent.fileName, mimetype: zapoContent.mimetype, caption: content.caption || '' } }
+        } else if (content.contacts) {
+          const list = content.contacts.contacts || []
+          if (list.length === 1) {
+            zapoContent = {
+              contactMessage: {
+                displayName: content.contacts.displayName || list[0].displayName || 'Contact',
+                vcard: list[0].vcard
+              }
+            }
+          } else {
+            zapoContent = {
+              contactsArrayMessage: {
+                displayName: content.contacts.displayName || 'Contacts',
+                contacts: list.map(c => ({ displayName: c.displayName || '', vcard: c.vcard }))
+              }
+            }
+          }
+          syntheticMessage = zapoContent
+        } else if (content.location) {
+          zapoContent = {
+            locationMessage: {
+              degreesLatitude: content.location.degreesLatitude,
+              degreesLongitude: content.location.degreesLongitude,
+              name: content.location.name,
+              address: content.location.address
+            }
+          }
+          syntheticMessage = zapoContent
+        } else if (typeof content.text === 'string') {
+          zapoContent = {
+            type: 'text',
+            text: content.text,
+            ...(contextInfo ? { contextInfo } : {})
+          }
+          syntheticMessage = { extendedTextMessage: { text: content.text } }
+        } else {
+          // Raw Proto.IMessage passthrough
+          zapoContent = content
+          syntheticMessage = content
+        }
+      } else if (typeof content === 'string') {
+        zapoContent = { type: 'text', text: content }
+        syntheticMessage = { conversation: content }
+      }
+
+      const res = await client.message.send(to, zapoContent, sendOpts)
+      const msgId = res?.id || options.messageId || generateMessageID()
+      return {
+        key: {
+          remoteJid: to,
+          fromMe: true,
+          id: msgId
+        },
+        message: syntheticMessage || {},
+        messageTimestamp: Math.floor(Date.now() / 1000)
+      }
+    },
+
+    async groupMetadata(jid) {
+      const meta = await client.group.queryGroupMetadata(jid)
+      const mapped = mapGroupMetadataToBaileys(meta)
+      if (mapped?.participants) {
+        for (const p of mapped.participants) {
+          if (p.lid && p.phoneNumber) rememberLidPair(p.lid, p.phoneNumber)
+        }
+      }
+      return mapped
+    },
+
+    async groupFetchAllParticipating() {
+      const list = await client.group.queryAllGroups()
+      const out = {}
+      for (const meta of list || []) {
+        const mapped = mapGroupMetadataToBaileys(meta)
+        if (mapped?.id) out[mapped.id] = mapped
+      }
+      return out
+    },
+
+    async groupParticipantsUpdate(jid, participants, action) {
+      const list = (Array.isArray(participants) ? participants : [participants]).map(p => normalizeRecipientJid(String(p)))
+      let results = []
+      if (action === 'add') results = await client.group.addParticipants(jid, list)
+      else if (action === 'remove') results = await client.group.removeParticipants(jid, list)
+      else if (action === 'promote') results = await client.group.promoteParticipants(jid, list)
+      else if (action === 'demote') results = await client.group.demoteParticipants(jid, list)
+      else throw new Error(`Unsupported group action: ${action}`)
+      return (results || []).map(r => ({
+        status: String(r.code ?? (r.status === 'ok' ? 200 : 400)),
+        jid: r.phoneNumber || r.jid,
+        content: r.raw
+      }))
+    },
+
+    async groupCreate(subject, participants = []) {
+      const list = participants.map(p => normalizeRecipientJid(String(p)))
+      const meta = await client.group.createGroup(subject, list)
+      return mapGroupMetadataToBaileys(meta)
+    },
+
+    async groupLeave(jid) {
+      const list = Array.isArray(jid) ? jid : [jid]
+      await client.group.leaveGroup(list)
+    },
+
+    async groupUpdateSubject(jid, subject) {
+      await client.group.setSubject(jid, String(subject || ''))
+    },
+
+    async groupUpdateDescription(jid, description) {
+      await client.group.setDescription(jid, description === undefined ? null : description)
+    },
+
+    async groupSettingUpdate(jid, setting) {
+      if (setting === 'announcement') return await client.group.setSetting(jid, 'announce', true)
+      if (setting === 'not_announcement') return await client.group.setSetting(jid, 'announce', false)
+      if (setting === 'locked') return await client.group.setSetting(jid, 'restrict', true)
+      if (setting === 'unlocked') return await client.group.setSetting(jid, 'restrict', false)
+      throw new Error(`Unsupported group setting: ${setting}`)
+    },
+
+    async groupInviteCode(jid) {
+      return await client.group.queryInviteCode(jid)
+    },
+
+    async groupRevokeInvite(jid) {
+      const res = await client.group.revokeInvite(jid)
+      return res?.code || ''
+    },
+
+    async groupAcceptInvite(code) {
+      const res = await client.group.joinGroupViaLink(code)
+      return res?.groupJid || ''
+    },
+
+    async groupGetInviteInfo(code) {
+      return await client.group.queryGroupInviteInfo(code)
+    },
+
+    async groupRequestParticipantsList(jid) {
+      return await client.group.queryMembershipApprovalRequests(jid)
+    },
+
+    async groupRequestParticipantsUpdate(jid, participants, action) {
+      const list = Array.isArray(participants) ? participants : [participants]
+      if (action === 'approve') await client.group.approveMembershipRequests(jid, list)
+      else await client.group.rejectMembershipRequests(jid, list)
+      return list.map(j => ({ status: '200', jid: j }))
+    },
+
+    async groupAcceptInviteV4() {
+      throw new Error('groupAcceptInviteV4 is not supported on zapo-js; use groupAcceptInvite(code)')
+    },
+
+    async profilePictureUrl(jid, type = 'image') {
+      const picType = type === 'image' ? 'image' : 'preview'
+      const res = await client.profile.getProfilePicture(jid, picType)
+      return res?.url || null
+    },
+
+    async updateProfilePicture(jid, content) {
+      const bytes = await resolveMediaInput(content)
+      const u8 = Buffer.isBuffer(bytes) ? new Uint8Array(bytes) : bytes
+      const selfJid = sock.user?.id
+      const target = jid && selfJid && !areJidsSameUser(jid, selfJid) ? jid : undefined
+      return await client.profile.setProfilePicture(u8, target)
+    },
+
+    async removeProfilePicture(jid) {
+      const selfJid = sock.user?.id
+      const target = jid && selfJid && !areJidsSameUser(jid, selfJid) ? jid : undefined
+      return await client.profile.deleteProfilePicture(target)
+    },
+
+    async updateProfileStatus(status) {
+      return await client.profile.setStatus(String(status || ''))
+    },
+
+    async updateProfileName(name) {
+      return await client.profile.setPushName(String(name || ''))
+    },
+
+    async fetchStatus(...jids) {
+      const list = jids.flat().filter(Boolean)
+      if (!list.length) return []
+      if (list.length === 1) {
+        const res = await client.profile.getStatus(list[0])
+        return { status: res?.status || '' }
+      }
+      const out = []
+      for (const j of list) {
+        try {
+          const res = await client.profile.getStatus(j)
+          out.push({ id: j, status: res?.status || '' })
+        } catch {
+          out.push({ id: j, status: '' })
+        }
+      }
+      return out
+    },
+
+    async fetchBlocklist() {
+      const res = await client.privacy.getBlocklist()
+      return res?.jids ? [...res.jids] : []
+    },
+
+    async updateBlockStatus(jid, action) {
+      if (action === 'block') return await client.privacy.blockUser(jid)
+      return await client.privacy.unblockUser(jid)
+    },
+
+    async onWhatsApp(...jids) {
+      const rawList = jids.flat().filter(Boolean)
+      if (!rawList.length) return []
+      const numbers = rawList.map(j => String(j).replace(/@.+$/, '').replace(/[^0-9]/g, '')).filter(Boolean)
+      if (!numbers.length) return []
+      try {
+        const results = await client.profile.getLidsByPhoneNumbers(numbers)
+        return rawList.map((raw, idx) => {
+          const num = numbers[idx]
+          const match = results.find(r => r.phoneJid?.startsWith(num + '@') || r.pnJid?.startsWith(num + '@')) || results[idx]
+          if (match && match.status !== 'out') {
+            const jid = `${num}@s.whatsapp.net`
+            if (match.lidJid) rememberLidPair(match.lidJid, jid)
+            return { exists: true, jid, lid: match.lidJid || undefined }
+          }
+          return { exists: false, jid: `${num}@s.whatsapp.net` }
+        })
+      } catch {
+        return numbers.map(num => ({ exists: true, jid: `${num}@s.whatsapp.net` }))
+      }
+    },
+
+    async sendPresenceUpdate(type, toJid) {
+      if (type === 'available' || type === 'unavailable') {
+        return await client.presence.send(type)
+      }
+      if (!toJid) return
+      if (type === 'composing') return await client.presence.sendChatstate(toJid, { state: 'composing' })
+      if (type === 'recording') return await client.presence.sendChatstate(toJid, { state: 'composing', media: 'audio' })
+      if (type === 'paused') return await client.presence.sendChatstate(toJid, { state: 'paused' })
+    },
+
+    async presenceSubscribe(jid) {
+      return await client.presence.subscribe(jid)
+    },
+
+    async readMessages(keys = []) {
+      const byChat = new Map()
+      for (const k of Array.isArray(keys) ? keys : [keys]) {
+        if (!k?.remoteJid || !k?.id) continue
+        if (!byChat.has(k.remoteJid)) byChat.set(k.remoteJid, [])
+        byChat.get(k.remoteJid).push(k)
+      }
+      for (const [chatJid, list] of byChat.entries()) {
+        const participant = list[0].participant
+        await client.message.sendReceipt(
+          chatJid,
+          list.map(x => x.id),
+          { type: 'read', ...(participant ? { participant } : {}) }
+        ).catch(() => {})
+      }
+    },
+
+    async rejectCall(callId, callFrom) {
+      if (!callId) return
+      await client.lowlevel.sendNode({
+        tag: 'call',
+        attrs: {
+          to: callFrom || '',
+          id: generateMessageID('CALL')
+        },
+        content: [
+          {
+            tag: 'reject',
+            attrs: {
+              'call-id': callId,
+              'call-creator': callFrom || '',
+              count: '0'
+            }
+          }
+        ]
+      }).catch(() => {})
+    },
+
+    async updateMediaMessage(msg) {
+      const target = msg?.key && msg?.message ? msg : null
+      if (!target) return msg
+      const retry = await client.message.requestMediaReupload(target)
+      if (retry?.result === 'success' && retry.directPath) {
+        const mtype = getContentType(target.message)
+        if (mtype && target.message[mtype]) {
+          target.message[mtype].directPath = retry.directPath
+        }
+      }
+      return target
+    },
+
+    async requestPairingCode(phoneNumber, customPairingCodeOrNotify, customCode) {
+      const clean = String(phoneNumber || '').replace(/[^0-9]/g, '')
+      if (typeof startConnect === 'function' && !connectStarted) {
+        startConnect()
+      }
+      if (typeof customPairingCodeOrNotify === 'string') {
+        const trimmed = customPairingCodeOrNotify.trim()
+        return await client.auth.requestPairingCode(clean, true, trimmed || undefined)
+      }
+      const shouldNotify = typeof customPairingCodeOrNotify === 'boolean' ? customPairingCodeOrNotify : true
+      const normalizedCustom = typeof customCode === 'string' && customCode.trim() ? customCode.trim() : undefined
+      return await client.auth.requestPairingCode(clean, shouldNotify, normalizedCustom)
+    },
+
+    async chatModify(mod, jid) {
+      if (mod?.clear) {
+        return await client.chat?.clear?.(jid).catch(() => {})
+      }
+      if (mod?.archive !== undefined) {
+        return await client.chat?.archive?.(jid, Boolean(mod.archive)).catch(() => {})
+      }
+      if (mod?.pin !== undefined) {
+        return await client.chat?.pin?.(jid, Boolean(mod.pin)).catch(() => {})
+      }
+      if (mod?.mute !== undefined) {
+        return await client.chat?.mute?.(jid, mod.mute).catch(() => {})
+      }
+    },
+
+    async logout() {
+      await client.logout().catch(() => {})
+    },
+
+    async end() {
+      wsReadyState = 3
+      await client.disconnect().catch(() => {})
+    }
+  }
+
+  // --- Wire zapo-js events -> Baileys events ---
+
+  client.on('auth_qr', ({ qr }) => {
+    ev.emit('connection.update', { qr, connection: 'connecting' })
+  })
+
+  client.on('auth_pairing_code', ({ code }) => {
+    ev.emit('connection.update', { pairingCode: code })
+  })
+
+  client.on('auth_paired', async ({ credentials }) => {
+    syncIdentityFromClient()
+    await zapoStore.flush(sessionId).catch(() => {})
+    ev.emit('creds.update', {
+      registered: true,
+      me: credentials?.meJid ? {
+        id: jidNormalizedUser(credentials.meJid),
+        lid: credentials.meLid ? jidNormalizedUser(credentials.meLid) : undefined
+      } : undefined
+    })
+    ev.emit('connection.update', { isNewLogin: true })
+  })
+
+  client.on('connection', (event) => {
+    if (event.status === 'open') {
+      wsReadyState = 1
+      syncIdentityFromClient()
+      ev.emit('creds.update', sock.authState.creds)
+      ev.emit('connection.update', {
+        connection: 'open',
+        isNewLogin: Boolean(event.isNewLogin),
+        isOnline: true,
+        receivedPendingNotifications: true
+      })
+    } else if (event.status === 'close') {
+      wsReadyState = 3
+      const statusCode = mapDisconnectCode(event.reason, event.code, event.isLogout)
+      const err = new Error(event.reason || 'connection_closed')
+      err.output = { statusCode }
+      ev.emit('connection.update', {
+        connection: 'close',
+        isOnline: false,
+        lastDisconnect: { error: err, date: new Date() }
+      })
+    }
+  })
+
+  client.on('message', (event) => {
+    try {
+      const k = event.key || {}
+      if (k.remoteJid && k.remoteJidAlt) {
+        rememberLidPair(k.remoteJid, k.remoteJidAlt)
+        rememberLidPair(k.remoteJidAlt, k.remoteJid)
+      }
+      if (k.participant && k.participantAlt) {
+        rememberLidPair(k.participant, k.participantAlt)
+        rememberLidPair(k.participantAlt, k.participant)
+      }
+      const webMsg = {
+        key: {
+          remoteJid: k.remoteJid,
+          fromMe: Boolean(k.fromMe),
+          id: k.id,
+          ...(k.participant ? { participant: k.participant } : {}),
+          ...(k.remoteJidAlt ? { remoteJidAlt: k.remoteJidAlt } : {}),
+          ...(k.participantAlt ? { participantAlt: k.participantAlt } : {})
+        },
+        message: event.message || {},
+        messageTimestamp: event.timestampSeconds || Math.floor(Date.now() / 1000),
+        pushName: event.pushName || undefined,
+        ...(k.participant ? { participant: k.participant } : {})
+      }
+      ev.emit('messages.upsert', {
+        messages: [webMsg],
+        type: event.offline ? 'append' : 'notify'
+      })
+    } catch (err) {
+      console.warn('[zapo-adapter] message event error:', err?.message || err)
+    }
+  })
+
+  client.on('message_protocol', (event) => {
+    try {
+      const pm = event.protocolMessage
+      if (!pm) return
+      // Type 0 === REVOKE
+      if (pm.type === 0 && pm.key) {
+        ev.emit('message.delete', {
+          keys: [pm.key],
+          key: pm.key
+        })
+      }
+    } catch {}
+  })
+
+  client.on('group', (event) => {
+    try {
+      const info = buildStubMessageFromGroupEvent(event)
+      if (!info) return
+      const { groupJid, authorJid, stubType, stubParams, pJids } = info
+
+      if (event.action === 'add' || event.action === 'remove' || event.action === 'promote' || event.action === 'demote' || event.action === 'invite') {
+        const participants = (event.participants || []).map(p => ({
+          id: p.phoneJid || p.jid || p.lidJid || '',
+          jid: p.phoneJid || p.jid || p.lidJid || '',
+          lid: p.lidJid || undefined,
+          phoneNumber: p.phoneJid || undefined,
+          admin: p.role === 'superadmin' || p.role === 'admin' ? p.role : null
+        }))
+        ev.emit('group-participants.update', {
+          id: groupJid,
+          participants,
+          action: event.action === 'invite' ? 'add' : event.action,
+          author: authorJid
+        })
+      } else if (event.action === 'created_membership_requests' || event.action === 'revoked_membership_requests' || event.action === 'membership_approval_request') {
+        for (const req of event.membershipRequests || []) {
+          ev.emit('group.join-request', {
+            id: groupJid,
+            author: authorJid,
+            participant: req.phoneJid || req.jid,
+            participantPn: req.phoneJid,
+            action: event.action === 'revoked_membership_requests' ? 'revoked' : 'created',
+            method: event.requestMethod
+          })
+        }
+      } else {
+        const update = { id: groupJid, author: authorJid }
+        if (event.subject !== undefined) update.subject = event.subject
+        if (event.description !== undefined) update.desc = event.description
+        if (event.code !== undefined) update.inviteCode = event.code
+        if (event.action === 'announce') update.announce = Boolean(event.enabled)
+        if (event.action === 'restrict') update.restrict = Boolean(event.enabled)
+        if (event.action === 'ephemeral') update.ephemeral = event.expirationSeconds
+        ev.emit('groups.update', [update])
+      }
+
+      if (stubType != null && stubParams.length) {
+        ev.emit('messages.upsert', {
+          type: 'notify',
+          messages: [{
+            key: {
+              remoteJid: groupJid,
+              fromMe: false,
+              id: event.stanzaId || generateMessageID(),
+              ...(authorJid ? { participant: authorJid } : {})
+            },
+            messageStubType: stubType,
+            messageStubParameters: stubParams,
+            messageTimestamp: event.timestampSeconds || Math.floor(Date.now() / 1000)
+          }]
+        })
+      }
+    } catch (err) {
+      console.warn('[zapo-adapter] group event error:', err?.message || err)
+    }
+  })
+
+  client.on('presence', (event) => {
+    const id = event.chatJid
+    if (!id) return
+    ev.emit('presence.update', {
+      id,
+      presences: {
+        [id]: {
+          lastKnownPresence: event.type === 'available' ? 'available' : 'unavailable',
+          lastSeen: event.lastSeen?.timestampSeconds
+        }
+      }
+    })
+  })
+
+  client.on('chatstate', (event) => {
+    const id = event.chatJid
+    const sender = event.participantJid || id
+    if (!id || !sender) return
+    ev.emit('presence.update', {
+      id,
+      presences: {
+        [sender]: {
+          lastKnownPresence: event.state === 'composing'
+            ? (event.media === 'audio' ? 'recording' : 'composing')
+            : (event.state || 'paused')
+        }
+      }
+    })
+  })
+
+  client.on('call', (event) => {
+    ev.emit('call', [{
+      id: event.callId,
+      from: event.callerPnJid || event.callCreatorJid || event.senderLidJid,
+      status: event.type === 'offer' ? 'ringing' : (event.type || 'unknown'),
+      isVideo: Boolean(event.isVideo),
+      isGroup: Boolean(event.groupJid)
+    }])
+  })
+
+  client.on('debug_transport_node_in', ({ node }) => {
+    if (node?.tag === 'notification' && node.attrs?.type === 'w:gp2') {
+      wsEmitter.emit('CB:notification,type:w:gp2', node)
+    }
+  })
+
+  client.on('mex_notification', (event) => {
+    if (event.kind === 'lid_change' && event.oldLidJid && event.newLidJid) {
+      const pn = sock.isLid?.[event.oldLidJid]
+      if (pn) rememberLidPair(event.newLidJid, pn)
+    }
+  })
+
+  // Start connecting once the caller attaches connection.update (so auth_qr is never missed)
+  wsReadyState = 0
+  let connectStarted = false
+  const startConnect = () => {
+    if (connectStarted) return
+    connectStarted = true
+    ev.emit('connection.update', { connection: 'connecting' })
+    client.connect().catch((err) => {
+      const msg = err?.message || String(err)
+      if (!/disconnected|closed/i.test(msg)) {
+        const statusCode = DisconnectReason.connectionLost
+        const wrapped = err instanceof Error ? err : new Error(msg)
+        wrapped.output = { statusCode }
+        wsReadyState = 3
+        ev.emit('connection.update', {
+          connection: 'close',
+          isOnline: false,
+          lastDisconnect: { error: wrapped, date: new Date() }
+        })
+      }
+    })
+  }
+  ev.on('newListener', (eventName) => {
+    if (eventName === 'connection.update' && !connectStarted) {
+      queueMicrotask(startConnect)
+    }
+  })
+  const fallbackTimer = setTimeout(startConnect, 2000)
+  if (typeof fallbackTimer.unref === 'function') fallbackTimer.unref()
+
+  return sock
+}
+
+export default makeWASocket
