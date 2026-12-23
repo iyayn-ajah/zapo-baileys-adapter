@@ -385,14 +385,38 @@ const INTERNAL_SYNC_PROTOCOL_TYPES = new Set([
   44  // GROUP_ROOT_KEY_SHARE
 ])
 
+const MESSAGE_ENVELOPE_KEYS = new Set([
+  'ephemeralMessage',
+  'viewOnceMessage',
+  'viewOnceMessageV2',
+  'viewOnceMessageV2Extension',
+  'documentWithCaptionMessage',
+  'deviceSentMessage',
+  'editedMessage',
+  'associatedChildMessage'
+])
+
 function toPlainMessageObject(raw: any): Record<string, any> | null {
   if (!raw || typeof raw !== 'object') return null
-  const out: Record<string, any> = {}
+  const contentEntries: Array<[string, any]> = []
+  const metaEntries: Array<[string, any]> = []
   for (const key of Object.keys(raw)) {
     if (key === '$$unknownFieldCount') continue
-    const val = raw[key]
-    if (val !== null && val !== undefined) out[key] = val
+    let val = raw[key]
+    if (val === null || val === undefined) continue
+    if (MESSAGE_ENVELOPE_KEYS.has(key) && val && typeof val === 'object' && val.message && typeof val.message === 'object') {
+      const innerPlain = toPlainMessageObject(val.message)
+      if (innerPlain) val = { ...val, message: innerPlain }
+    }
+    if (IGNORED_META_KEYS.has(key)) {
+      metaEntries.push([key, val])
+    } else {
+      contentEntries.push([key, val])
+    }
   }
+  const out: Record<string, any> = {}
+  for (const [k, v] of contentEntries) out[k] = v
+  for (const [k, v] of metaEntries) out[k] = v
   return out
 }
 
@@ -1186,7 +1210,8 @@ function normalizeNativeFlowMessage(interactiveMsg: any): any {
     nativeFlowMessage: {
       ...nf,
       ...(normalizedButtons !== undefined ? { buttons: normalizedButtons } : {}),
-      messageParamsJson: typeof nf.messageParamsJson === 'string' ? nf.messageParamsJson : ''
+      messageParamsJson: typeof nf.messageParamsJson === 'string' ? nf.messageParamsJson : '',
+      messageVersion: nf.messageVersion !== undefined ? Number(nf.messageVersion) : 1
     }
   }
 }
@@ -1896,7 +1921,8 @@ export function makeWASocket(connectionOptions: any = {}) {
               ...(content.footer !== undefined ? { footer: { text: String(content.footer) } } : {}),
               nativeFlowMessage: {
                 buttons: nfButtons,
-                messageParamsJson: typeof content.messageParamsJson === 'string' ? content.messageParamsJson : ''
+                messageParamsJson: typeof content.messageParamsJson === 'string' ? content.messageParamsJson : '',
+                messageVersion: content.messageVersion !== undefined ? Number(content.messageVersion) : 1
               },
               ...(content.contextInfo ? { contextInfo: content.contextInfo } : {})
             }
@@ -2390,7 +2416,7 @@ export function makeWASocket(connectionOptions: any = {}) {
       if (!k.remoteJid || !k.id) return
       const plainMsg = toPlainMessageObject(event.message)
       if (!shouldForwardIncomingMessage(plainMsg)) return
-      const webMsg = {
+      const webMsgObj = {
         key: {
           remoteJid: k.remoteJid,
           fromMe: Boolean(k.fromMe),
@@ -2404,6 +2430,9 @@ export function makeWASocket(connectionOptions: any = {}) {
         pushName: event.pushName || (k.fromMe ? sock.user?.name : undefined) || undefined,
         ...(k.participant ? { participant: k.participant } : {})
       }
+      const webMsg = proto?.WebMessageInfo?.fromObject
+        ? proto.WebMessageInfo.fromObject(webMsgObj)
+        : webMsgObj
       ev.emit('messages.upsert', {
         messages: [webMsg],
         type: event.offline ? 'append' : 'notify'
