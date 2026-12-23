@@ -1291,8 +1291,84 @@ function sanitizeAdditionalNodesForMessage(to: string, message: any, additionalN
   return out
 }
 
+function normalizeSectionsList(sections: any[]): any[] {
+  return sections.map((sec: any) => ({
+    title: sec.title || '',
+    ...(sec.highlight_label ? { highlight_label: sec.highlight_label } : {}),
+    rows: Array.isArray(sec.rows)
+      ? sec.rows.map((r: any) => ({
+          ...(r.header ? { header: String(r.header) } : {}),
+          title: String(r.title || ''),
+          ...(r.description ? { description: String(r.description) } : {}),
+          id: String(r.id ?? r.rowId ?? r.title ?? '')
+        }))
+      : []
+  }))
+}
+
 function buildNativeFlowButtonsFromContent(content: any): any[] {
   const buttons: any[] = []
+  if (Array.isArray(content.nativeFlow)) {
+    for (const btn of content.nativeFlow) {
+      if (!btn || typeof btn !== 'object') continue
+      if (btn.name && btn.buttonParamsJson !== undefined) {
+        const params = btn.buttonParamsJson
+        buttons.push({
+          name: String(btn.name),
+          buttonParamsJson:
+            typeof params === 'string'
+              ? params
+              : params !== undefined && params !== null
+                ? JSON.stringify(params)
+                : '{}'
+        })
+      } else if (Array.isArray(btn.sections) && btn.sections.length > 0) {
+        buttons.push({
+          name: 'single_select',
+          buttonParamsJson: JSON.stringify({
+            title: String(btn.text ?? btn.title ?? btn.displayText ?? content.buttonText ?? 'Menu'),
+            sections: normalizeSectionsList(btn.sections)
+          })
+        })
+      } else if (btn.url) {
+        buttons.push({
+          name: 'cta_url',
+          buttonParamsJson: JSON.stringify({
+            display_text: String(btn.text ?? btn.displayText ?? ''),
+            url: String(btn.url),
+            merchant_url: String(btn.merchant_url ?? btn.url)
+          })
+        })
+      } else if (btn.copy !== undefined || btn.copy_code !== undefined || btn.copyCode !== undefined) {
+        const copyCode = String(btn.copy_code ?? btn.copyCode ?? btn.copy ?? '')
+        buttons.push({
+          name: 'cta_copy',
+          buttonParamsJson: JSON.stringify({
+            display_text: String(btn.text ?? btn.displayText ?? ''),
+            ...(btn.id !== undefined ? { id: String(btn.id) } : {}),
+            copy_code: copyCode
+          })
+        })
+      } else if (btn.phone !== undefined || btn.phoneNumber !== undefined || btn.phone_number !== undefined) {
+        buttons.push({
+          name: 'cta_call',
+          buttonParamsJson: JSON.stringify({
+            display_text: String(btn.text ?? btn.displayText ?? ''),
+            phone_number: String(btn.phone_number ?? btn.phoneNumber ?? btn.phone ?? '')
+          })
+        })
+      } else if (btn.id !== undefined || btn.text !== undefined || btn.displayText !== undefined) {
+        const displayText = String(btn.text ?? btn.displayText ?? btn.id ?? '')
+        buttons.push({
+          name: 'quick_reply',
+          buttonParamsJson: JSON.stringify({
+            display_text: displayText,
+            id: String(btn.id ?? displayText)
+          })
+        })
+      }
+    }
+  }
   if (Array.isArray(content.interactiveButtons)) {
     for (const btn of content.interactiveButtons) {
       if (!btn || typeof btn !== 'object') continue
@@ -1364,23 +1440,11 @@ function buildNativeFlowButtonsFromContent(content: any): any[] {
     }
   }
   if (Array.isArray(content.sections) && content.sections.length > 0) {
-    const normalizedSections = content.sections.map((sec: any) => ({
-      title: sec.title || '',
-      ...(sec.highlight_label ? { highlight_label: sec.highlight_label } : {}),
-      rows: Array.isArray(sec.rows)
-        ? sec.rows.map((r: any) => ({
-            ...(r.header ? { header: String(r.header) } : {}),
-            title: String(r.title || ''),
-            ...(r.description ? { description: String(r.description) } : {}),
-            id: String(r.id ?? r.rowId ?? r.title ?? '')
-          }))
-        : []
-    }))
     buttons.push({
       name: 'single_select',
       buttonParamsJson: JSON.stringify({
         title: String(content.buttonText || 'Menu'),
-        sections: normalizedSections
+        sections: normalizeSectionsList(content.sections)
       })
     })
   }
@@ -1678,6 +1742,7 @@ export function makeWASocket(connectionOptions: any = {}) {
             }
           }
         } else if (
+          (Array.isArray(content.nativeFlow) && content.nativeFlow.length > 0) ||
           (Array.isArray(content.interactiveButtons) && content.interactiveButtons.length > 0) ||
           (Array.isArray(content.buttons) && content.buttons.length > 0) ||
           (Array.isArray(content.templateButtons) && content.templateButtons.length > 0) ||
@@ -1691,10 +1756,24 @@ export function makeWASocket(connectionOptions: any = {}) {
           }
           if (content.image !== undefined || content.video !== undefined || content.document !== undefined) {
             const mediaPayload = content.image !== undefined
-              ? { image: content.image, mimetype: content.mimetype }
+              ? {
+                  image: content.image,
+                  mimetype: content.mimetype,
+                  ...(content.jpegThumbnail ? { jpegThumbnail: content.jpegThumbnail } : {})
+                }
               : content.video !== undefined
-                ? { video: content.video, mimetype: content.mimetype, gifPlayback: content.gifPlayback }
-                : { document: content.document, mimetype: content.mimetype, fileName: content.fileName }
+                ? {
+                    video: content.video,
+                    mimetype: content.mimetype,
+                    gifPlayback: content.gifPlayback,
+                    ...(content.jpegThumbnail ? { jpegThumbnail: content.jpegThumbnail } : {})
+                  }
+                : {
+                    document: content.document,
+                    mimetype: content.mimetype,
+                    fileName: content.fileName,
+                    ...(content.jpegThumbnail ? { jpegThumbnail: content.jpegThumbnail } : {})
+                  }
             const uploadedHeader = await prepareWAMessageMedia(mediaPayload, {
               upload: sock.waUploadToServer
             })
