@@ -234,16 +234,39 @@ export function getAggregateVotesInPollMessage({ message, pollUpdates }: any = {
   return result
 }
 
-// Augment zapo-js proto with lightweight fromObject/create helpers expected by legacy plugins
-function ensureFromObject(target) {
-  if (target && (typeof target === 'object' || typeof target === 'function') && typeof target.fromObject !== 'function') {
-    target.fromObject = (obj) => (obj && typeof obj === 'object' ? { ...obj } : {})
+// Augment zapo-js proto with fromObject/create helpers returning real instances
+// so prototype getters attached by legacy Baileys bots (e.g. serialize()) work.
+function ensureFromObject(target: any) {
+  if (!target || (typeof target !== 'object' && typeof target !== 'function')) return
+  if (typeof target.fromObject !== 'function') {
+    target.fromObject = (obj: any) => {
+      if (typeof target === 'function') {
+        if (!obj || typeof obj !== 'object') return new target()
+        if (obj instanceof target) return obj
+        try {
+          const inst = new target(obj)
+          for (const key of Object.keys(obj)) {
+            if (!Object.prototype.hasOwnProperty.call(inst, key) && obj[key] !== undefined) {
+              inst[key] = obj[key]
+            }
+          }
+          return inst
+        } catch {
+          return Object.assign(Object.create(target.prototype), obj)
+        }
+      }
+      return obj && typeof obj === 'object' ? { ...obj } : {}
+    }
+  }
+  if (typeof target.create !== 'function') {
+    target.create = (props: any) => target.fromObject(props)
   }
 }
 
 export const proto = rawProto
 if (proto) {
   ensureFromObject(proto.WebMessageInfo)
+  ensureFromObject(proto.MessageKey)
   ensureFromObject(proto.Message)
   ensureFromObject(proto.Message?.StickerMessage)
   ensureFromObject(proto.Message?.AudioMessage)
