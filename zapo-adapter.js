@@ -37,7 +37,7 @@ import {
   buildDeviceJid,
   WA_BROWSERS
 } from 'zapo-js-core'
-import { createZapoStore, createZapoFileBackend } from './zapo-store.js'
+import { createZapoStore, createZapoFileBackend } from './zapo-store.ts'
 
 export {
   WaClient,
@@ -76,28 +76,28 @@ export const STORIES_JID = 'status@broadcast'
 export const META_AI_JID = '13135550002@c.us'
 
 export const Browsers = {
-  ubuntu: (browser) => ['Ubuntu', browser, '22.04.4'],
-  macOS: (browser) => ['Mac OS', browser, '14.4.1'],
-  windows: (browser) => ['Windows', browser, '10.0.22631'],
-  baileys: (browser) => ['Baileys', browser, '6.5.0'],
-  appropriate: (browser) => [process.platform === 'darwin' ? 'Mac OS' : process.platform === 'win32' ? 'Windows' : 'Ubuntu', browser, '1.0.0']
+  ubuntu: (browser: string): [string, string, string] => ['Ubuntu', browser, '22.04.4'],
+  macOS: (browser: string): [string, string, string] => ['Mac OS', browser, '14.4.1'],
+  windows: (browser: string): [string, string, string] => ['Windows', browser, '10.0.22631'],
+  baileys: (browser: string): [string, string, string] => ['Baileys', browser, '6.5.0'],
+  appropriate: (browser: string): [string, string, string] => [process.platform === 'darwin' ? 'Mac OS' : process.platform === 'win32' ? 'Windows' : 'Ubuntu', browser, '1.0.0']
 }
 
-export const isJidGroup = (jid) => Boolean(jid && isGroupJid(String(jid)))
-export const isJidBroadcast = (jid) => Boolean(jid && isBroadcastJid(String(jid)))
-export const isJidStatusBroadcast = (jid) => Boolean(jid && isStatusBroadcastJid(String(jid)))
-export const isJidUser = (jid) => Boolean(jid && isUserJid(String(jid)))
-export const isJidNewsletter = (jid) => Boolean(jid && isNewsletterJid(String(jid)))
-export const isLidUser = (jid) => Boolean(jid && isLidJid(String(jid)))
-export const isJidBot = (jid) => Boolean(jid && isBotJid(String(jid)))
-export const isHostedJid = (jid) => Boolean(jid && isHostedDeviceJid(String(jid)))
+export const isJidGroup = (jid?: string | null) => Boolean(jid && isGroupJid(String(jid)))
+export const isJidBroadcast = (jid?: string | null) => Boolean(jid && isBroadcastJid(String(jid)))
+export const isJidStatusBroadcast = (jid?: string | null) => Boolean(jid && isStatusBroadcastJid(String(jid)))
+export const isJidUser = (jid?: string | null) => Boolean(jid && isUserJid(String(jid)))
+export const isJidNewsletter = (jid?: string | null) => Boolean(jid && isNewsletterJid(String(jid)))
+export const isLidUser = (jid?: string | null) => Boolean(jid && isLidJid(String(jid)))
+export const isJidBot = (jid?: string | null) => Boolean(jid && isBotJid(String(jid)))
+export const isHostedJid = (jid?: string | null) => Boolean(jid && isHostedDeviceJid(String(jid)))
 
-export function jidEncode(user, server, device, agent) {
+export function jidEncode(user: string | number | null | undefined, server: string, device?: number, agent?: number) {
   return `${user || ''}${agent ? `_${agent}` : ''}${device ? `:${device}` : ''}@${server}`
 }
 
 export const BufferJSON = {
-  replacer: (_k, value) => {
+  replacer: (_k: string, value: any) => {
     if (Buffer.isBuffer(value) || value instanceof Uint8Array) {
       return { type: 'Buffer', data: Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString('base64') }
     }
@@ -109,7 +109,7 @@ export const BufferJSON = {
     }
     return value
   },
-  reviver: (_k, value) => {
+  reviver: (_k: string, value: any) => {
     if (typeof value === 'object' && value !== null && value.type === 'Buffer' && value.data !== undefined) {
       return typeof value.data === 'string'
         ? Buffer.from(value.data, 'base64')
@@ -142,14 +142,14 @@ export function initAuthCreds() {
   }
 }
 
-export function makeInMemoryStore(_config = {}) {
-  const chats = new Map()
-  const contacts = {}
-  const messages = {}
-  const groupMetadata = {}
-  const presences = {}
+export function makeInMemoryStore(_config: any = {}) {
+  const chats = new Map<string, any>()
+  const contacts: Record<string, any> = {}
+  const messages: Record<string, any[]> = {}
+  const groupMetadata: Record<string, any> = {}
+  const presences: Record<string, any> = {}
 
-  const ensureChatMessages = (jid) => {
+  const ensureChatMessages = (jid: string) => {
     if (!messages[jid]) messages[jid] = []
     return messages[jid]
   }
@@ -160,9 +160,9 @@ export function makeInMemoryStore(_config = {}) {
     messages,
     groupMetadata,
     presences,
-    bind(ev) {
+    bind(ev: any) {
       if (!ev || typeof ev.on !== 'function') return
-      ev.on('messages.upsert', ({ messages: list }) => {
+      ev.on('messages.upsert', ({ messages: list }: any) => {
         for (const msg of list || []) {
           const jid = msg?.key?.remoteJid
           if (!jid) continue
@@ -172,25 +172,25 @@ export function makeInMemoryStore(_config = {}) {
           else arr.push(msg)
         }
       })
-      ev.on('contacts.upsert', (list) => {
+      ev.on('contacts.upsert', (list: any[]) => {
         for (const c of list || []) {
           if (c?.id) contacts[c.id] = { ...(contacts[c.id] || {}), ...c }
         }
       })
-      ev.on('groups.update', (list) => {
+      ev.on('groups.update', (list: any[]) => {
         for (const g of list || []) {
           if (g?.id) groupMetadata[g.id] = { ...(groupMetadata[g.id] || {}), ...g }
         }
       })
-      ev.on('presence.update', ({ id, presences: p }) => {
+      ev.on('presence.update', ({ id, presences: p }: any) => {
         if (id && p) presences[id] = { ...(presences[id] || {}), ...p }
       })
     },
-    async loadMessage(jid, id) {
+    async loadMessage(jid: string, id: string) {
       const arr = messages[jid] || []
       return arr.find(m => m?.key?.id === id)
     },
-    writeToFile(filePath) {
+    writeToFile(filePath: string) {
       const data = {
         chats: Array.from(chats.entries()),
         contacts,
@@ -199,7 +199,7 @@ export function makeInMemoryStore(_config = {}) {
       }
       fs.writeFileSync(filePath, JSON.stringify(data, BufferJSON.replacer))
     },
-    readFromFile(filePath) {
+    readFromFile(filePath: string) {
       if (!fs.existsSync(filePath)) return
       const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'), BufferJSON.reviver)
       if (Array.isArray(raw?.chats)) {
@@ -213,22 +213,22 @@ export function makeInMemoryStore(_config = {}) {
   }
 }
 
-export function getAggregateVotesInPollMessage({ message, pollUpdates } = {}) {
+export function getAggregateVotesInPollMessage({ message, pollUpdates }: any = {}) {
   const options =
     message?.pollCreationMessage?.options ||
     message?.pollCreationMessageV2?.options ||
     message?.pollCreationMessageV3?.options ||
     []
-  const result = options.map(opt => ({
+  const result = options.map((opt: any) => ({
     name: opt.optionName || '',
-    voters: []
+    voters: [] as string[]
   }))
   if (Array.isArray(pollUpdates)) {
     for (const upd of pollUpdates) {
       const voter = upd?.pollUpdateMessageKey?.participant || upd?.pollUpdateMessageKey?.remoteJid || ''
       const selected = upd?.vote?.selectedOptions || []
       for (const optName of selected) {
-        const hit = result.find(r => r.name === optName)
+        const hit = result.find((r: any) => r.name === optName)
         if (hit && voter && !hit.voters.includes(voter)) hit.voters.push(voter)
       }
     }
@@ -238,10 +238,10 @@ export function getAggregateVotesInPollMessage({ message, pollUpdates } = {}) {
 
 // Augment zapo-js proto with fromObject/create helpers returning real instances
 // so prototype getters attached by legacy Baileys bots (e.g. serialize()) work.
-function ensureFromObject(target) {
+function ensureFromObject(target: any) {
   if (!target || (typeof target !== 'object' && typeof target !== 'function')) return
   if (typeof target.fromObject !== 'function') {
-    target.fromObject = (obj) => {
+    target.fromObject = (obj: any) => {
       if (typeof target === 'function') {
         if (!obj || typeof obj !== 'object') return new target()
         if (obj instanceof target) return obj
@@ -261,7 +261,7 @@ function ensureFromObject(target) {
     }
   }
   if (typeof target.create !== 'function') {
-    target.create = (props) => target.fromObject(props)
+    target.create = (props: any) => target.fromObject(props)
   }
 }
 
@@ -385,9 +385,9 @@ const INTERNAL_SYNC_PROTOCOL_TYPES = new Set([
   44  // GROUP_ROOT_KEY_SHARE
 ])
 
-function toPlainMessageObject(raw) {
+function toPlainMessageObject(raw: any): Record<string, any> | null {
   if (!raw || typeof raw !== 'object') return null
-  const out = {}
+  const out: Record<string, any> = {}
   for (const key of Object.keys(raw)) {
     if (key === '$$unknownFieldCount') continue
     const val = raw[key]
@@ -396,7 +396,7 @@ function toPlainMessageObject(raw) {
   return out
 }
 
-function shouldForwardIncomingMessage(msgObj) {
+function shouldForwardIncomingMessage(msgObj: Record<string, any> | null): boolean {
   if (!msgObj || typeof msgObj !== 'object') return false
   const contentKeys = Object.keys(msgObj).filter(k => !IGNORED_META_KEYS.has(k))
   if (contentKeys.length === 0) return false
@@ -409,7 +409,7 @@ function shouldForwardIncomingMessage(msgObj) {
   return true
 }
 
-export function getContentType(message) {
+export function getContentType(message: any) {
   if (!message || typeof message !== 'object') return undefined
   return zapoGetContentType(message) || Object.keys(message).find(k => !IGNORED_META_KEYS.has(k) && message[k] !== null && message[k] !== undefined)
 }
@@ -436,7 +436,7 @@ export async function toBuffer(stream) {
   return Buffer.concat(chunks)
 }
 
-export async function encryptedStream(inputStream, mediaType = 'sticker', options = {}) {
+export async function encryptedStream(inputStream, mediaType = 'sticker', options: any = {}) {
   const mediaKey = options.mediaKey || await WaMediaCrypto.generateMediaKey()
   const readable = inputStream instanceof Readable ? inputStream : Readable.from(inputStream)
   const result = await WaMediaCrypto.encryptReadable(mediaType, mediaKey, readable, options)
@@ -510,7 +510,7 @@ function normalizeMediaProtoFields(msgObj) {
   return copy
 }
 
-export async function downloadContentFromMessage(mediaMessage, mediaType, options = {}) {
+export async function downloadContentFromMessage(mediaMessage, mediaType, options: any = {}) {
   const normalized = normalizeMediaProtoFields(mediaMessage)
   const wrapped = wrapSingleMediaNode(normalized, mediaType)
   if (!wrapped) throw new Error(`Unsupported media type: ${mediaType}`)
@@ -521,7 +521,7 @@ export async function downloadContentFromMessage(mediaMessage, mediaType, option
   })
 }
 
-export async function downloadMediaMessage(message, type = 'buffer', options = {}, ctx = {}) {
+export async function downloadMediaMessage(message, type = 'buffer', options: any = {}, ctx = {}) {
   const msgObj = message?.message ? normalizeMessageContent(message.message) : normalizeMessageContent(message)
   if (!msgObj) throw new Error('Message has no downloadable content')
   const detected = inferMediaTypeFromObject(msgObj)
@@ -594,7 +594,7 @@ const VOICE_NOTE_MIMETYPE = 'audio/ogg; codecs=opus'
 const OPUS_HEAD_MARKER = Buffer.from('OpusHead')
 let _ffmpegMissing = false
 
-function isOggOpusBuffer(buf) {
+function isOggOpusBuffer(buf: Uint8Array | null | undefined): boolean {
   if (!buf || buf.length < 36) return false
   if (buf[0] !== 0x4f || buf[1] !== 0x67 || buf[2] !== 0x67 || buf[3] !== 0x53) return false
   const headLen = Math.min(buf.length, 160)
@@ -603,7 +603,7 @@ function isOggOpusBuffer(buf) {
   return idx !== -1 && idx < headLen
 }
 
-function isMonoOggOpusBuffer(buf) {
+function isMonoOggOpusBuffer(buf: Uint8Array | null | undefined): boolean {
   if (!buf || buf.length < 36) return false
   if (buf[0] !== 0x4f || buf[1] !== 0x67 || buf[2] !== 0x67 || buf[3] !== 0x53) return false
   const headLen = Math.min(buf.length, 160)
@@ -612,38 +612,38 @@ function isMonoOggOpusBuffer(buf) {
   return idx !== -1 && idx < headLen && idx + 9 < b.length && b[idx + 9] === 1
 }
 
-function runFfmpeg(args, timeoutMs = 45000) {
+function runFfmpeg(args: string[], timeoutMs = 45000): Promise<Buffer | null> {
   if (_ffmpegMissing) return Promise.resolve(null)
   return new Promise((resolve) => {
     let settled = false
-    const finish = (val) => {
+    const finish = (val: Buffer | null) => {
       if (settled) return
       settled = true
       clearTimeout(timer)
       resolve(val)
     }
 
-    let child
+    let child: any
     try {
       child = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] })
-    } catch (err) {
+    } catch (err: any) {
       if (err && err.code === 'ENOENT') _ffmpegMissing = true
       finish(null)
       return
     }
 
-    const chunks = []
+    const chunks: Buffer[] = []
     const timer = setTimeout(() => {
       try { child.kill('SIGKILL') } catch {}
       finish(null)
     }, timeoutMs)
 
-    child.stdout.on('data', (chunk) => chunks.push(chunk))
-    child.on('error', (err) => {
+    child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk))
+    child.on('error', (err: any) => {
       if (err && err.code === 'ENOENT') _ffmpegMissing = true
       finish(null)
     })
-    child.on('close', (code) => {
+    child.on('close', (code: number | null) => {
       if (code === 0 && chunks.length > 0) {
         finish(Buffer.concat(chunks))
       } else {
@@ -653,7 +653,7 @@ function runFfmpeg(args, timeoutMs = 45000) {
   })
 }
 
-async function withTempAudioFile(input, fn) {
+async function withTempAudioFile<T>(input: any, fn: (tmpPath: string, buf?: Buffer) => Promise<T>): Promise<T | null> {
   if (typeof input === 'string') {
     return await fn(input)
   }
@@ -672,7 +672,7 @@ async function withTempAudioFile(input, fn) {
   }
 }
 
-async function transcodeToOggOpus(inputPath) {
+async function transcodeToOggOpus(inputPath: string): Promise<Buffer | null> {
   return await runFfmpeg([
     '-y',
     '-v', 'error',
@@ -691,7 +691,7 @@ async function transcodeToOggOpus(inputPath) {
   ])
 }
 
-async function analyzeAudioWaveform(inputPath) {
+async function analyzeAudioWaveform(inputPath: string): Promise<{ waveform: Uint8Array; durationSeconds: number } | null> {
   const pcm = await runFfmpeg([
     '-v', 'error',
     '-i', inputPath,
@@ -707,7 +707,7 @@ async function analyzeAudioWaveform(inputPath) {
   const durationSeconds = Math.max(1, Math.round(totalSamples / 8000))
   const samples = 64
   const blockSize = Math.max(1, Math.floor(totalSamples / samples))
-  const rawBars = new Array(samples)
+  const rawBars: number[] = new Array(samples)
   let maxBar = 0
 
   for (let i = 0; i < samples; i++) {
@@ -733,7 +733,10 @@ async function analyzeAudioWaveform(inputPath) {
   return { waveform, durationSeconds }
 }
 
-async function prepareVoiceNoteAudio(media, opts = {}) {
+async function prepareVoiceNoteAudio(
+  media: any,
+  opts: { mimetype?: string; seconds?: number; waveform?: Uint8Array } = {}
+): Promise<{ media: Buffer; mimetype: string; seconds?: number; waveform?: Uint8Array }> {
   const buf = Buffer.isBuffer(media)
     ? media
     : (media instanceof Uint8Array
@@ -775,7 +778,7 @@ async function prepareVoiceNoteAudio(media, opts = {}) {
 
 function createDefaultMediaProcessor() {
   return {
-    async normalizeVoiceNote(input) {
+    async normalizeVoiceNote(input: any): Promise<Readable | null> {
       if (_ffmpegMissing) return null
       if (input instanceof Uint8Array && isMonoOggOpusBuffer(input)) return null
       const converted = await withTempAudioFile(input, async (tmpPath, buf) => {
@@ -785,14 +788,14 @@ function createDefaultMediaProcessor() {
       if (!converted || converted.length === 0) return null
       return Readable.from([converted])
     },
-    async computeWaveform(input) {
+    async computeWaveform(input: any): Promise<{ waveform: Uint8Array; durationSeconds: number } | null> {
       if (_ffmpegMissing) return null
       return await withTempAudioFile(input, async (tmpPath) => await analyzeAudioWaveform(tmpPath))
     }
   }
 }
 
-export async function prepareWAMessageMedia(message, options = {}) {
+export async function prepareWAMessageMedia(message, options: any = {}) {
   const uploadFn = options.upload
   if (typeof uploadFn !== 'function') {
     throw new Error('prepareWAMessageMedia requires options.upload')
@@ -856,7 +859,7 @@ export async function prepareWAMessageMedia(message, options = {}) {
     mimetype: finalMime
   })
 
-  const msgNode = {
+  const msgNode: Record<string, any> = {
     url: uploaded.url || uploaded.mediaUrl,
     directPath: uploaded.directPath,
     mediaKey: ensureUint8(uploaded.mediaKey),
@@ -878,13 +881,13 @@ export async function prepareWAMessageMedia(message, options = {}) {
   if (message.isLottie !== undefined) msgNode.isLottie = Boolean(message.isLottie)
   if (message.contextInfo) msgNode.contextInfo = message.contextInfo
 
-  return { [protoKey]: msgNode }
+  return { [protoKey]: msgNode } as Record<string, any>
 }
 
-export async function generateWAMessageContent(content, options = {}) {
+export async function generateWAMessageContent(content, options: any = {}) {
   if (!content || typeof content !== 'object') return {}
   if (typeof content.text === 'string') {
-    const ext = { text: content.text }
+    const ext: Record<string, any> = { text: content.text }
     if (options.backgroundColor) ext.backgroundArgb = options.backgroundColor
     if (content.mentions || content.contextInfo) {
       ext.contextInfo = {
@@ -945,7 +948,7 @@ export function generateForwardMessageContent(message, forceForward = false) {
   return content
 }
 
-export function generateWAMessageFromContent(jid, message, options = {}) {
+export function generateWAMessageFromContent(jid, message, options: any = {}) {
   const id = options.messageId || generateMessageID()
   const timestamp = options.timestamp
     ? Math.floor((options.timestamp instanceof Date ? options.timestamp.getTime() : Number(options.timestamp)) / 1000)
@@ -982,7 +985,7 @@ export function generateWAMessageFromContent(jid, message, options = {}) {
   }
 }
 
-export async function generateWAMessage(jid, content, options = {}) {
+export async function generateWAMessage(jid, content, options: any = {}) {
   const msgContent = await generateWAMessageContent(content, options)
   return generateWAMessageFromContent(jid, msgContent, options)
 }
@@ -1009,7 +1012,7 @@ export async function fetchLatestBaileysVersion() {
 
 let _sharedZapoStore = null
 let _sharedSessionDir = './sessions'
-const _authStateStoreMap = new WeakMap()
+const _authStateStoreMap = new WeakMap<object, any>()
 
 export async function useMultiFileAuthState(sessionDir = './sessions') {
   _sharedSessionDir = sessionDir
@@ -1122,7 +1125,7 @@ function buildQuoteOption(quoted) {
 }
 
 function buildContextInfoFromOptions(content, options) {
-  const ctx = {}
+  const ctx: Record<string, any> = {}
   const srcCtx = content?.contextInfo || options?.contextInfo
   if (srcCtx && typeof srcCtx === 'object') {
     if (srcCtx.stanzaId) ctx.quotedMessageId = srcCtx.stanzaId
@@ -1153,18 +1156,18 @@ const BUTTON_CONTENT_KEYS = [
   'templateButtonReplyMessage'
 ]
 
-function isButtonContentObject(msg) {
+function isButtonContentObject(msg: any): boolean {
   if (!msg || typeof msg !== 'object') return false
   return BUTTON_CONTENT_KEYS.some((k) => msg[k] !== undefined && msg[k] !== null)
 }
 
-function normalizeNativeFlowMessage(interactiveMsg) {
+function normalizeNativeFlowMessage(interactiveMsg: any): any {
   if (!interactiveMsg || typeof interactiveMsg !== 'object' || !interactiveMsg.nativeFlowMessage) {
     return interactiveMsg
   }
   const nf = interactiveMsg.nativeFlowMessage
   const normalizedButtons = Array.isArray(nf.buttons)
-    ? nf.buttons.map((btn) => {
+    ? nf.buttons.map((btn: any) => {
         if (!btn || typeof btn !== 'object') return btn
         const params = btn.buttonParamsJson
         return {
@@ -1188,7 +1191,7 @@ function normalizeNativeFlowMessage(interactiveMsg) {
   }
 }
 
-function unwrapButtonEnvelope(message) {
+function unwrapButtonEnvelope(message: any): any {
   if (!message || typeof message !== 'object') return message
   let current = message
   let outerCtxInfo = current.messageContextInfo
@@ -1217,9 +1220,9 @@ function unwrapButtonEnvelope(message) {
   return out
 }
 
-function sanitizeAdditionalNodesForMessage(to, message, additionalNodes) {
+function sanitizeAdditionalNodesForMessage(to: string, message: any, additionalNodes: any): any[] {
   const isGroup = isGroupJid(to)
-  const inner = unwrapMessage(message) || {}
+  const inner: any = unwrapMessage(message) || {}
   const zapoAutoAddsBiz = Boolean(
     inner.listMessage ||
     inner.buttonsMessage ||
@@ -1239,7 +1242,7 @@ function sanitizeAdditionalNodesForMessage(to, message, additionalNodes) {
   )
   const needsFallbackBiz = Boolean(!zapoAutoAddsBiz && inner.interactiveMessage)
 
-  const out = []
+  const out: any[] = []
   let hasBiz = false
   let hasMeta = false
   let hasBot = false
@@ -1288,8 +1291,8 @@ function sanitizeAdditionalNodesForMessage(to, message, additionalNodes) {
   return out
 }
 
-function buildNativeFlowButtonsFromContent(content) {
-  const buttons = []
+function buildNativeFlowButtonsFromContent(content: any): any[] {
+  const buttons: any[] = []
   if (Array.isArray(content.interactiveButtons)) {
     for (const btn of content.interactiveButtons) {
       if (!btn || typeof btn !== 'object') continue
@@ -1361,11 +1364,11 @@ function buildNativeFlowButtonsFromContent(content) {
     }
   }
   if (Array.isArray(content.sections) && content.sections.length > 0) {
-    const normalizedSections = content.sections.map((sec) => ({
+    const normalizedSections = content.sections.map((sec: any) => ({
       title: sec.title || '',
       ...(sec.highlight_label ? { highlight_label: sec.highlight_label } : {}),
       rows: Array.isArray(sec.rows)
-        ? sec.rows.map((r) => ({
+        ? sec.rows.map((r: any) => ({
             ...(r.header ? { header: String(r.header) } : {}),
             title: String(r.title || ''),
             ...(r.description ? { description: String(r.description) } : {}),
@@ -1430,7 +1433,7 @@ function buildStubMessageFromGroupEvent(event) {
  * Baileys-compatible WASocket facade built directly on top of zapo-js WaClient.
  * Keeps existing handler.js and all 200+ plugins working unchanged.
  */
-export function makeWASocket(connectionOptions = {}) {
+export function makeWASocket(connectionOptions: any = {}) {
   const authMappedStore = connectionOptions.auth ? _authStateStoreMap.get(connectionOptions.auth) : null
   const zapoStore = connectionOptions.zapoStore || authMappedStore || _sharedZapoStore || createZapoStore(_sharedSessionDir)
   const sessionId = connectionOptions.sessionId || 'default'
@@ -1519,10 +1522,10 @@ export function makeWASocket(connectionOptions = {}) {
 
   const wsShim = {
     get readyState() { return wsReadyState },
-    on: (...args) => wsEmitter.on(...args),
-    off: (...args) => wsEmitter.off(...args),
-    once: (...args) => wsEmitter.once(...args),
-    removeListener: (...args) => wsEmitter.removeListener(...args),
+    on: (...args: any[]) => (wsEmitter.on as any)(...args),
+    off: (...args: any[]) => (wsEmitter.off as any)(...args),
+    once: (...args: any[]) => (wsEmitter.once as any)(...args),
+    removeListener: (...args: any[]) => (wsEmitter.removeListener as any)(...args),
     close: () => {
       wsReadyState = 3
       client.disconnect().catch(() => {})
@@ -1575,7 +1578,7 @@ export function makeWASocket(connectionOptions = {}) {
       return await client.lowlevel.sendNode(node)
     },
 
-    async waUploadToServer(mediaSource, opts = {}) {
+    async waUploadToServer(mediaSource, opts: any = {}) {
       const resolved = await resolveMediaInput(mediaSource)
       const rawType = opts.mediaType || 'image'
       const validTypes = ['image', 'video', 'audio', 'document', 'sticker', 'ptv', 'gif', 'ptt']
@@ -1592,7 +1595,7 @@ export function makeWASocket(connectionOptions = {}) {
       }
     },
 
-    async relayMessage(jid, message, options = {}) {
+    async relayMessage(jid, message, options: any = {}) {
       const to = normalizeRecipientJid(String(jid || ''))
       const normalizedMessage = unwrapButtonEnvelope(message)
       const customNodes = sanitizeAdditionalNodesForMessage(to, normalizedMessage, options.additionalNodes)
@@ -1604,11 +1607,11 @@ export function makeWASocket(connectionOptions = {}) {
       return res?.id || options.messageId || generateMessageID()
     },
 
-    async sendMessage(jid, content, options = {}) {
+    async sendMessage(jid, content, options: any = {}) {
       const to = normalizeRecipientJid(String(jid || ''))
       const quote = buildQuoteOption(options.quoted)
       const contextInfo = buildContextInfoFromOptions(content, options)
-      const sendOpts = {
+      const sendOpts: Record<string, any> = {
         ...(options.messageId ? { id: options.messageId } : {}),
         ...(quote ? { quote } : {}),
         ...(contextInfo ? { contextInfo } : {}),
@@ -1681,7 +1684,7 @@ export function makeWASocket(connectionOptions = {}) {
           (Array.isArray(content.sections) && content.sections.length > 0)
         ) {
           const nfButtons = buildNativeFlowButtonsFromContent(content)
-          let header = {
+          let header: Record<string, any> = {
             title: String(content.title || ''),
             ...(content.subtitle ? { subtitle: String(content.subtitle) } : {}),
             hasMediaAttachment: false
@@ -1874,7 +1877,7 @@ export function makeWASocket(connectionOptions = {}) {
 
     async groupFetchAllParticipating() {
       const list = await client.group.queryAllGroups()
-      const out = {}
+      const out: Record<string, any> = {}
       for (const meta of list || []) {
         const mapped = mapGroupMetadataToBaileys(meta)
         if (mapped?.id) out[mapped.id] = mapped
@@ -2101,7 +2104,7 @@ export function makeWASocket(connectionOptions = {}) {
       return target
     },
 
-    async requestPairingCode(phoneNumber, customPairingCodeOrNotify, customCode) {
+    async requestPairingCode(phoneNumber: string, customPairingCodeOrNotify?: string | boolean, customCode?: string) {
       const clean = String(phoneNumber || '').replace(/[^0-9]/g, '')
       if (typeof startConnect === 'function' && !connectStarted) {
         startConnect()
@@ -2179,7 +2182,7 @@ export function makeWASocket(connectionOptions = {}) {
     } else if (event.status === 'close') {
       wsReadyState = 3
       const statusCode = mapDisconnectCode(event.reason, event.code, event.isLogout)
-      const err = new Error(event.reason || 'connection_closed')
+      const err: any = new Error(event.reason || 'connection_closed')
       err.output = { statusCode }
       ev.emit('connection.update', {
         connection: 'close',
@@ -2272,7 +2275,7 @@ export function makeWASocket(connectionOptions = {}) {
           })
         }
       } else {
-        const update = { id: groupJid, author: authorJid }
+        const update: Record<string, any> = { id: groupJid, author: authorJid }
         if (event.subject !== undefined) update.subject = event.subject
         if (event.description !== undefined) update.desc = event.description
         if (event.code !== undefined) update.inviteCode = event.code
@@ -2367,7 +2370,7 @@ export function makeWASocket(connectionOptions = {}) {
       const msg = err?.message || String(err)
       if (!/disconnected|closed/i.test(msg)) {
         const statusCode = DisconnectReason.connectionLost
-        const wrapped = err instanceof Error ? err : new Error(msg)
+        const wrapped: any = err instanceof Error ? err : new Error(msg)
         wrapped.output = { statusCode }
         wsReadyState = 3
         ev.emit('connection.update', {
