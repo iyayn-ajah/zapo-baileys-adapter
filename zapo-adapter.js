@@ -420,6 +420,82 @@ function toPlainMessageObject(raw) {
   return out
 }
 
+function normalizeIncomingButtonResponse(msgObj) {
+  if (!msgObj || typeof msgObj !== 'object') return msgObj
+  const next = {}
+  let changed = false
+
+  const ir = msgObj.interactiveResponseMessage
+  const hasLegacyResp = Boolean(
+    msgObj.buttonsResponseMessage ||
+    msgObj.listResponseMessage ||
+    msgObj.templateButtonReplyMessage
+  )
+
+  if (ir && typeof ir === 'object' && !hasLegacyResp) {
+    const nfr = ir.nativeFlowResponseMessage
+    const rawParams = nfr?.paramsJson
+    let parsedParams = null
+    if (typeof rawParams === 'string' && rawParams.trim()) {
+      try {
+        parsedParams = JSON.parse(rawParams)
+      } catch {}
+    } else if (rawParams && typeof rawParams === 'object') {
+      parsedParams = rawParams
+    }
+
+    const selectedId =
+      parsedParams?.id ??
+      parsedParams?.rowId ??
+      parsedParams?.selectedRowId ??
+      parsedParams?.selectedId ??
+      parsedParams?.selectedButtonId
+    const displayText =
+      ir.body?.text ??
+      parsedParams?.title ??
+      parsedParams?.display_text ??
+      parsedParams?.displayText ??
+      ''
+
+    if (selectedId !== undefined && selectedId !== null && String(selectedId) !== '') {
+      const idStr = String(selectedId)
+      const textStr = String(displayText || idStr)
+      const ctxInfo = ir.contextInfo && typeof ir.contextInfo === 'object' ? ir.contextInfo : undefined
+      if (nfr?.name === 'single_select') {
+        next.listResponseMessage = {
+          title: textStr,
+          listType: 1,
+          singleSelectReply: { selectedRowId: idStr },
+          ...(parsedParams?.description ? { description: String(parsedParams.description) } : {}),
+          ...(ctxInfo ? { contextInfo: ctxInfo } : {})
+        }
+      } else {
+        next.buttonsResponseMessage = {
+          selectedButtonId: idStr,
+          selectedDisplayText: textStr,
+          type: 1,
+          ...(ctxInfo ? { contextInfo: ctxInfo } : {})
+        }
+      }
+      changed = true
+    }
+  }
+
+  for (const key of Object.keys(msgObj)) {
+    let val = msgObj[key]
+    if (MESSAGE_ENVELOPE_KEYS.has(key) && val && typeof val === 'object' && val.message && typeof val.message === 'object') {
+      const normalizedInner = normalizeIncomingButtonResponse(val.message)
+      if (normalizedInner !== val.message) {
+        val = { ...val, message: normalizedInner }
+        changed = true
+      }
+    }
+    next[key] = val
+  }
+
+  return changed ? next : msgObj
+}
+
 function shouldForwardIncomingMessage(msgObj) {
   if (!msgObj || typeof msgObj !== 'object') return false
   const contentKeys = Object.keys(msgObj).filter(k => !IGNORED_META_KEYS.has(k))
@@ -2411,8 +2487,9 @@ export function makeWASocket(connectionOptions = {}) {
         rememberLidPair(k.participantAlt, k.participant)
       }
       if (!k.remoteJid || !k.id) return
-      const plainMsg = toPlainMessageObject(event.message)
-      if (!shouldForwardIncomingMessage(plainMsg)) return
+      const rawPlainMsg = toPlainMessageObject(event.message)
+      if (!shouldForwardIncomingMessage(rawPlainMsg)) return
+      const plainMsg = normalizeIncomingButtonResponse(rawPlainMsg)
       const webMsgObj = {
         key: {
           remoteJid: k.remoteJid,
