@@ -1,6 +1,8 @@
 import { EventEmitter } from 'node:events'
 import crypto from 'node:crypto'
+import { spawn } from 'node:child_process'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
 import {
@@ -588,6 +590,211 @@ async function resolveMediaInput(input) {
   return input
 }
 
+const VOICE_NOTE_MIMETYPE = 'audio/ogg; codecs=opus'
+const OPUS_HEAD_MARKER = Buffer.from('OpusHead')
+let _ffmpegMissing = false
+
+function isOggOpusBuffer(buf: Uint8Array | null | undefined): boolean {
+  if (!buf || buf.length < 36) return false
+  if (buf[0] !== 0x4f || buf[1] !== 0x67 || buf[2] !== 0x67 || buf[3] !== 0x53) return false
+  const headLen = Math.min(buf.length, 160)
+  const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength)
+  const idx = b.indexOf(OPUS_HEAD_MARKER, 0)
+  return idx !== -1 && idx < headLen
+}
+
+function isMonoOggOpusBuffer(buf: Uint8Array | null | undefined): boolean {
+  if (!buf || buf.length < 36) return false
+  if (buf[0] !== 0x4f || buf[1] !== 0x67 || buf[2] !== 0x67 || buf[3] !== 0x53) return false
+  const headLen = Math.min(buf.length, 160)
+  const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength)
+  const idx = b.indexOf(OPUS_HEAD_MARKER, 0)
+  return idx !== -1 && idx < headLen && idx + 9 < b.length && b[idx + 9] === 1
+}
+
+function runFfmpeg(args: string[], timeoutMs = 45000): Promise<Buffer | null> {
+  if (_ffmpegMissing) return Promise.resolve(null)
+  return new Promise((resolve) => {
+    let settled = false
+    const finish = (val: Buffer | null) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(val)
+    }
+
+    let child: any
+    try {
+      child = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] })
+    } catch (err: any) {
+      if (err && err.code === 'ENOENT') _ffmpegMissing = true
+      finish(null)
+      return
+    }
+
+    const chunks: Buffer[] = []
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL') } catch {}
+      finish(null)
+    }, timeoutMs)
+
+    child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk))
+    child.on('error', (err: any) => {
+      if (err && err.code === 'ENOENT') _ffmpegMissing = true
+      finish(null)
+    })
+    child.on('close', (code: number | null) => {
+      if (code === 0 && chunks.length > 0) {
+        finish(Buffer.concat(chunks))
+      } else {
+        finish(null)
+      }
+    })
+  })
+}
+
+async function withTempAudioFile<T>(input: any, fn: (tmpPath: string, buf?: Buffer) => Promise<T>): Promise<T | null> {
+  if (typeof input === 'string') {
+    return await fn(input)
+  }
+  const buf = Buffer.isBuffer(input)
+    ? input
+    : (input instanceof Uint8Array
+        ? Buffer.from(input.buffer, input.byteOffset, input.byteLength)
+        : await toBuffer(input))
+  if (!buf || buf.length === 0) return null
+  const tmpPath = path.join(os.tmpdir(), `zapo-vn-${crypto.randomBytes(8).toString('hex')}.bin`)
+  await fs.promises.writeFile(tmpPath, buf)
+  try {
+    return await fn(tmpPath, buf)
+  } finally {
+    await fs.promises.unlink(tmpPath).catch(() => {})
+  }
+}
+
+async function transcodeToOggOpus(inputPath: string): Promise<Buffer | null> {
+  return await runFfmpeg([
+    '-y',
+    '-v', 'error',
+    '-i', inputPath,
+    '-vn',
+    '-map_metadata', '-1',
+    '-ac', '1',
+    '-ar', '48000',
+    '-c:a', 'libopus',
+    '-b:a', '32k',
+    '-application', 'voip',
+    '-vbr', 'on',
+    '-compression_level', '10',
+    '-f', 'ogg',
+    'pipe:1'
+  ])
+}
+
+async function analyzeAudioWaveform(inputPath: string): Promise<{ waveform: Uint8Array; durationSeconds: number } | null> {
+  const pcm = await runFfmpeg([
+    '-v', 'error',
+    '-i', inputPath,
+    '-vn',
+    '-ac', '1',
+    '-ar', '8000',
+    '-f', 's16le',
+    'pipe:1'
+  ])
+  if (!pcm || pcm.length < 2) return null
+
+  const totalSamples = Math.floor(pcm.length / 2)
+  const durationSeconds = Math.max(1, Math.round(totalSamples / 8000))
+  const samples = 64
+  const blockSize = Math.max(1, Math.floor(totalSamples / samples))
+  const rawBars: number[] = new Array(samples)
+  let maxBar = 0
+
+  for (let i = 0; i < samples; i++) {
+    const start = i * blockSize
+    const end = Math.min(totalSamples, start + blockSize)
+    let sum = 0
+    let count = 0
+    for (let j = start; j < end; j++) {
+      sum += Math.abs(pcm.readInt16LE(j * 2)) / 32768
+      count++
+    }
+    const avg = count > 0 ? sum / count : 0
+    rawBars[i] = avg
+    if (avg > maxBar) maxBar = avg
+  }
+
+  const waveform = new Uint8Array(samples)
+  if (maxBar > 0) {
+    for (let i = 0; i < samples; i++) {
+      waveform[i] = Math.min(100, Math.max(0, Math.round((rawBars[i] / maxBar) * 100)))
+    }
+  }
+  return { waveform, durationSeconds }
+}
+
+async function prepareVoiceNoteAudio(
+  media: any,
+  opts: { mimetype?: string; seconds?: number; waveform?: Uint8Array } = {}
+): Promise<{ media: Buffer; mimetype: string; seconds?: number; waveform?: Uint8Array }> {
+  const buf = Buffer.isBuffer(media)
+    ? media
+    : (media instanceof Uint8Array
+        ? Buffer.from(media.buffer, media.byteOffset, media.byteLength)
+        : (media ? await toBuffer(media) : Buffer.alloc(0)))
+
+  let outMedia = buf
+  let isOggOpus = isOggOpusBuffer(buf)
+  const isMonoOpus = isMonoOggOpusBuffer(buf)
+  let seconds = opts.seconds !== undefined && Number.isFinite(Number(opts.seconds)) && Number(opts.seconds) > 0
+    ? Math.floor(Number(opts.seconds))
+    : undefined
+  let waveform = opts.waveform ? ensureUint8(opts.waveform) : undefined
+
+  if (buf.length > 0 && (!_ffmpegMissing) && (!isMonoOpus || seconds === undefined || !waveform)) {
+    await withTempAudioFile(buf, async (tmpPath) => {
+      if (!isMonoOpus) {
+        const converted = await transcodeToOggOpus(tmpPath)
+        if (converted && converted.length > 0 && isOggOpusBuffer(converted)) {
+          outMedia = converted
+          isOggOpus = true
+        }
+      }
+      if (seconds === undefined || !waveform) {
+        const analyzed = await analyzeAudioWaveform(tmpPath)
+        if (analyzed) {
+          if (!waveform && analyzed.waveform) waveform = analyzed.waveform
+          if (seconds === undefined && analyzed.durationSeconds !== undefined) {
+            seconds = analyzed.durationSeconds
+          }
+        }
+      }
+    })
+  }
+
+  const mimetype = isOggOpus ? VOICE_NOTE_MIMETYPE : (opts.mimetype || VOICE_NOTE_MIMETYPE)
+  return { media: outMedia, mimetype, seconds, waveform }
+}
+
+function createDefaultMediaProcessor() {
+  return {
+    async normalizeVoiceNote(input: any): Promise<Readable | null> {
+      if (_ffmpegMissing) return null
+      if (input instanceof Uint8Array && isMonoOggOpusBuffer(input)) return null
+      const converted = await withTempAudioFile(input, async (tmpPath, buf) => {
+        if (buf && isMonoOggOpusBuffer(buf)) return null
+        return await transcodeToOggOpus(tmpPath)
+      })
+      if (!converted || converted.length === 0) return null
+      return Readable.from([converted])
+    },
+    async computeWaveform(input: any): Promise<{ waveform: Uint8Array; durationSeconds: number } | null> {
+      if (_ffmpegMissing) return null
+      return await withTempAudioFile(input, async (tmpPath) => await analyzeAudioWaveform(tmpPath))
+    }
+  }
+}
+
 export async function prepareWAMessageMedia(message, options: any = {}) {
   const uploadFn = options.upload
   if (typeof uploadFn !== 'function') {
@@ -613,7 +820,7 @@ export async function prepareWAMessageMedia(message, options: any = {}) {
     mediaType = message.ptt ? 'ptt' : 'audio'
     protoKey = 'audioMessage'
     rawMedia = message.audio
-    defaultMime = message.mimetype || (message.ptt ? 'audio/ogg; codecs=opus' : 'audio/mpeg')
+    defaultMime = message.mimetype || (message.ptt ? VOICE_NOTE_MIMETYPE : 'audio/mpeg')
   } else if (message.sticker) {
     mediaType = 'sticker'
     protoKey = 'stickerMessage'
@@ -628,10 +835,28 @@ export async function prepareWAMessageMedia(message, options: any = {}) {
     throw new Error('Unsupported media payload in prepareWAMessageMedia')
   }
 
-  const resolved = await resolveMediaInput(rawMedia)
+  let resolved = await resolveMediaInput(rawMedia)
+  let finalMime = defaultMime
+  let audioSeconds = message.seconds !== undefined && Number.isFinite(Number(message.seconds))
+    ? Number(message.seconds)
+    : undefined
+  let audioWaveform = message.waveform ? ensureUint8(message.waveform) : undefined
+
+  if (mediaType === 'ptt') {
+    const vn = await prepareVoiceNoteAudio(resolved, {
+      mimetype: message.mimetype,
+      seconds: audioSeconds,
+      waveform: audioWaveform
+    })
+    resolved = vn.media
+    finalMime = vn.mimetype
+    audioSeconds = vn.seconds
+    audioWaveform = vn.waveform
+  }
+
   const uploaded = await uploadFn(resolved, {
-    mediaType: mediaType === 'gif' ? 'video' : (mediaType === 'ptt' ? 'audio' : mediaType),
-    mimetype: defaultMime
+    mediaType: mediaType === 'gif' ? 'video' : mediaType,
+    mimetype: finalMime
   })
 
   const msgNode: Record<string, any> = {
@@ -642,13 +867,14 @@ export async function prepareWAMessageMedia(message, options: any = {}) {
     fileEncSha256: ensureUint8(uploaded.fileEncSha256),
     fileLength: uploaded.fileLength,
     mediaKeyTimestamp: uploaded.mediaKeyTimestamp || Math.floor(Date.now() / 1000),
-    mimetype: uploaded.mimetype || defaultMime
+    mimetype: mediaType === 'ptt' ? finalMime : (uploaded.mimetype || finalMime)
   }
 
   if (message.caption) msgNode.caption = message.caption
   if (message.fileName) msgNode.fileName = message.fileName
   if (message.ptt !== undefined) msgNode.ptt = Boolean(message.ptt)
-  if (message.seconds !== undefined) msgNode.seconds = Number(message.seconds)
+  if (audioSeconds !== undefined) msgNode.seconds = audioSeconds
+  if (audioWaveform) msgNode.waveform = audioWaveform
   if (message.gifPlayback !== undefined) msgNode.gifPlayback = Boolean(message.gifPlayback)
   if (message.jpegThumbnail) msgNode.jpegThumbnail = ensureUint8(message.jpegThumbnail)
   if (message.isAnimated !== undefined) msgNode.isAnimated = Boolean(message.isAnimated)
@@ -919,6 +1145,248 @@ function buildContextInfoFromOptions(content, options) {
   return Object.keys(ctx).length ? ctx : undefined
 }
 
+const BUTTON_CONTENT_KEYS = [
+  'interactiveMessage',
+  'buttonsMessage',
+  'listMessage',
+  'templateMessage',
+  'interactiveResponseMessage',
+  'buttonsResponseMessage',
+  'listResponseMessage',
+  'templateButtonReplyMessage'
+]
+
+function isButtonContentObject(msg: any): boolean {
+  if (!msg || typeof msg !== 'object') return false
+  return BUTTON_CONTENT_KEYS.some((k) => msg[k] !== undefined && msg[k] !== null)
+}
+
+function normalizeNativeFlowMessage(interactiveMsg: any): any {
+  if (!interactiveMsg || typeof interactiveMsg !== 'object' || !interactiveMsg.nativeFlowMessage) {
+    return interactiveMsg
+  }
+  const nf = interactiveMsg.nativeFlowMessage
+  const normalizedButtons = Array.isArray(nf.buttons)
+    ? nf.buttons.map((btn: any) => {
+        if (!btn || typeof btn !== 'object') return btn
+        const params = btn.buttonParamsJson
+        return {
+          ...btn,
+          buttonParamsJson:
+            typeof params === 'string'
+              ? params
+              : params !== undefined && params !== null
+                ? JSON.stringify(params)
+                : '{}'
+        }
+      })
+    : nf.buttons
+  return {
+    ...interactiveMsg,
+    nativeFlowMessage: {
+      ...nf,
+      ...(normalizedButtons !== undefined ? { buttons: normalizedButtons } : {}),
+      messageParamsJson: typeof nf.messageParamsJson === 'string' ? nf.messageParamsJson : ''
+    }
+  }
+}
+
+function unwrapButtonEnvelope(message: any): any {
+  if (!message || typeof message !== 'object') return message
+  let current = message
+  let outerCtxInfo = current.messageContextInfo
+  for (let i = 0; i < 4; i++) {
+    const env =
+      current.viewOnceMessage?.message ||
+      current.viewOnceMessageV2?.message ||
+      current.viewOnceMessageV2Extension?.message
+    if (!env || typeof env !== 'object' || !isButtonContentObject(env)) break
+    outerCtxInfo = {
+      ...(outerCtxInfo || {}),
+      ...(env.messageContextInfo || {})
+    }
+    current = env
+  }
+  const out = current === message ? { ...message } : { ...current }
+  if (current !== message && outerCtxInfo && Object.keys(outerCtxInfo).length > 0) {
+    out.messageContextInfo = outerCtxInfo
+  }
+  if (out.interactiveMessage?.nativeFlowMessage) {
+    out.interactiveMessage = normalizeNativeFlowMessage(out.interactiveMessage)
+  }
+  if (out === message || (current === message && !out.interactiveMessage?.nativeFlowMessage)) {
+    return message
+  }
+  return out
+}
+
+function sanitizeAdditionalNodesForMessage(to: string, message: any, additionalNodes: any): any[] {
+  const isGroup = isGroupJid(to)
+  const inner: any = unwrapMessage(message) || {}
+  const zapoAutoAddsBiz = Boolean(
+    inner.listMessage ||
+    inner.buttonsMessage ||
+    inner.interactiveMessage?.nativeFlowMessage
+  )
+  const zapoAutoAddsMeta = Boolean(
+    inner.pollCreationMessage ||
+    inner.pollCreationMessageV2 ||
+    inner.pollCreationMessageV3 ||
+    inner.pollCreationMessageV5 ||
+    inner.pollCreationMessageV6 ||
+    inner.pollUpdateMessage ||
+    inner.eventMessage ||
+    inner.encEventResponseMessage ||
+    message?.viewOnceMessage ||
+    message?.viewOnceMessageV2
+  )
+  const needsFallbackBiz = Boolean(!zapoAutoAddsBiz && inner.interactiveMessage)
+
+  const out: any[] = []
+  let hasBiz = false
+  let hasMeta = false
+  let hasBot = false
+
+  if (Array.isArray(additionalNodes)) {
+    for (const node of additionalNodes) {
+      if (!node || typeof node !== 'object' || typeof node.tag !== 'string') continue
+      if (node.tag === 'biz') {
+        if (zapoAutoAddsBiz || hasBiz) continue
+        hasBiz = true
+      } else if (node.tag === 'meta') {
+        if (zapoAutoAddsMeta || hasMeta) continue
+        hasMeta = true
+      } else if (node.tag === 'bot') {
+        if (isGroup || hasBot) continue
+        hasBot = true
+      }
+      out.push({
+        tag: node.tag,
+        attrs: node.attrs && typeof node.attrs === 'object' ? { ...node.attrs } : {},
+        content: node.content
+      })
+    }
+  }
+
+  if (needsFallbackBiz && !hasBiz) {
+    out.push({
+      tag: 'biz',
+      attrs: {},
+      content: [
+        {
+          tag: 'interactive',
+          attrs: { type: 'native_flow', v: '1' },
+          content: [
+            {
+              tag: 'native_flow',
+              attrs: { v: '9', name: 'mixed' },
+              content: undefined
+            }
+          ]
+        }
+      ]
+    })
+  }
+
+  return out
+}
+
+function buildNativeFlowButtonsFromContent(content: any): any[] {
+  const buttons: any[] = []
+  if (Array.isArray(content.interactiveButtons)) {
+    for (const btn of content.interactiveButtons) {
+      if (!btn || typeof btn !== 'object') continue
+      const params = btn.buttonParamsJson
+      buttons.push({
+        name: String(btn.name || 'quick_reply'),
+        buttonParamsJson:
+          typeof params === 'string'
+            ? params
+            : params !== undefined && params !== null
+              ? JSON.stringify(params)
+              : '{}'
+      })
+    }
+  }
+  if (Array.isArray(content.buttons)) {
+    for (const btn of content.buttons) {
+      if (!btn || typeof btn !== 'object') continue
+      if (btn.name && btn.buttonParamsJson !== undefined) {
+        buttons.push({
+          name: String(btn.name),
+          buttonParamsJson:
+            typeof btn.buttonParamsJson === 'string'
+              ? btn.buttonParamsJson
+              : JSON.stringify(btn.buttonParamsJson)
+        })
+      } else {
+        const displayText = btn.buttonText?.displayText ?? btn.displayText ?? btn.text ?? ''
+        const id = btn.buttonId ?? btn.id ?? displayText
+        buttons.push({
+          name: 'quick_reply',
+          buttonParamsJson: JSON.stringify({
+            display_text: String(displayText),
+            id: String(id)
+          })
+        })
+      }
+    }
+  }
+  if (Array.isArray(content.templateButtons)) {
+    for (const btn of content.templateButtons) {
+      if (!btn || typeof btn !== 'object') continue
+      if (btn.urlButton) {
+        buttons.push({
+          name: 'cta_url',
+          buttonParamsJson: JSON.stringify({
+            display_text: String(btn.urlButton.displayText || ''),
+            url: String(btn.urlButton.url || ''),
+            merchant_url: String(btn.urlButton.url || '')
+          })
+        })
+      } else if (btn.callButton) {
+        buttons.push({
+          name: 'cta_call',
+          buttonParamsJson: JSON.stringify({
+            display_text: String(btn.callButton.displayText || ''),
+            phone_number: String(btn.callButton.phoneNumber || '')
+          })
+        })
+      } else if (btn.quickReplyButton) {
+        buttons.push({
+          name: 'quick_reply',
+          buttonParamsJson: JSON.stringify({
+            display_text: String(btn.quickReplyButton.displayText || ''),
+            id: String(btn.quickReplyButton.id || '')
+          })
+        })
+      }
+    }
+  }
+  if (Array.isArray(content.sections) && content.sections.length > 0) {
+    const normalizedSections = content.sections.map((sec: any) => ({
+      title: sec.title || '',
+      ...(sec.highlight_label ? { highlight_label: sec.highlight_label } : {}),
+      rows: Array.isArray(sec.rows)
+        ? sec.rows.map((r: any) => ({
+            ...(r.header ? { header: String(r.header) } : {}),
+            title: String(r.title || ''),
+            ...(r.description ? { description: String(r.description) } : {}),
+            id: String(r.id ?? r.rowId ?? r.title ?? '')
+          }))
+        : []
+    }))
+    buttons.push({
+      name: 'single_select',
+      buttonParamsJson: JSON.stringify({
+        title: String(content.buttonText || 'Menu'),
+        sections: normalizedSections
+      })
+    })
+  }
+  return buttons
+}
+
 function buildStubMessageFromGroupEvent(event) {
   const action = event.action
   const groupJid = event.groupJid || event.chatJid
@@ -982,7 +1450,13 @@ export function makeWASocket(connectionOptions: any = {}) {
       connectTimeoutMs: connectionOptions.connectTimeoutMs || 60000,
       markOnlineOnConnect: connectionOptions.markOnlineOnConnect ?? true,
       recoverFromClientTooOld: true,
-      history: { enabled: Boolean(connectionOptions.syncFullHistory) }
+      history: { enabled: Boolean(connectionOptions.syncFullHistory) },
+      media: connectionOptions.media || {
+        processor: createDefaultMediaProcessor(),
+        normalizeVoiceNote: true,
+        generateWaveform: true,
+        generateProbe: false
+      }
     },
     createNoopLogger()
   )
@@ -1123,12 +1597,12 @@ export function makeWASocket(connectionOptions: any = {}) {
 
     async relayMessage(jid, message, options: any = {}) {
       const to = normalizeRecipientJid(String(jid || ''))
-      const res = await client.message.send(to, message, {
+      const normalizedMessage = unwrapButtonEnvelope(message)
+      const customNodes = sanitizeAdditionalNodesForMessage(to, normalizedMessage, options.additionalNodes)
+      const res = await client.message.send(to, normalizedMessage, {
         ...(options.messageId ? { id: options.messageId } : {}),
         ...(options.additionalAttributes ? { additionalAttributes: options.additionalAttributes } : {}),
-        ...(Array.isArray(options.additionalNodes) && options.additionalNodes.length
-          ? { customNodes: options.additionalNodes }
-          : {})
+        ...(customNodes.length ? { customNodes } : {})
       })
       return res?.id || options.messageId || generateMessageID()
     },
@@ -1203,6 +1677,47 @@ export function makeWASocket(connectionOptions: any = {}) {
               selectableOptionsCount: zapoContent.selectableCount
             }
           }
+        } else if (
+          (Array.isArray(content.interactiveButtons) && content.interactiveButtons.length > 0) ||
+          (Array.isArray(content.buttons) && content.buttons.length > 0) ||
+          (Array.isArray(content.templateButtons) && content.templateButtons.length > 0) ||
+          (Array.isArray(content.sections) && content.sections.length > 0)
+        ) {
+          const nfButtons = buildNativeFlowButtonsFromContent(content)
+          let header: Record<string, any> = {
+            title: String(content.title || ''),
+            ...(content.subtitle ? { subtitle: String(content.subtitle) } : {}),
+            hasMediaAttachment: false
+          }
+          if (content.image !== undefined || content.video !== undefined || content.document !== undefined) {
+            const mediaPayload = content.image !== undefined
+              ? { image: content.image, mimetype: content.mimetype }
+              : content.video !== undefined
+                ? { video: content.video, mimetype: content.mimetype, gifPlayback: content.gifPlayback }
+                : { document: content.document, mimetype: content.mimetype, fileName: content.fileName }
+            const uploadedHeader = await prepareWAMessageMedia(mediaPayload, {
+              upload: sock.waUploadToServer
+            })
+            header = {
+              title: String(content.title || ''),
+              ...(content.subtitle ? { subtitle: String(content.subtitle) } : {}),
+              hasMediaAttachment: true,
+              ...uploadedHeader
+            }
+          }
+          zapoContent = {
+            interactiveMessage: {
+              header,
+              body: { text: String(content.text ?? content.caption ?? '') },
+              ...(content.footer !== undefined ? { footer: { text: String(content.footer) } } : {}),
+              nativeFlowMessage: {
+                buttons: nfButtons,
+                messageParamsJson: typeof content.messageParamsJson === 'string' ? content.messageParamsJson : ''
+              },
+              ...(content.contextInfo ? { contextInfo: content.contextInfo } : {})
+            }
+          }
+          syntheticMessage = zapoContent
         } else if (content.image !== undefined) {
           const media = await resolveMediaInput(content.image)
           zapoContent = {
@@ -1228,15 +1743,40 @@ export function makeWASocket(connectionOptions: any = {}) {
           syntheticMessage = { videoMessage: { caption: content.caption || '', mimetype: zapoContent.mimetype } }
         } else if (content.audio !== undefined) {
           const media = await resolveMediaInput(content.audio)
+          const isPtt = Boolean(content.ptt)
+          const rawSeconds = content.seconds !== undefined && Number.isFinite(Number(content.seconds))
+            ? Number(content.seconds)
+            : undefined
+          const rawWaveform = content.waveform ? ensureUint8(content.waveform) : undefined
+          const audioData = isPtt
+            ? await prepareVoiceNoteAudio(media, {
+                mimetype: content.mimetype,
+                seconds: rawSeconds,
+                waveform: rawWaveform
+              })
+            : {
+                media,
+                mimetype: content.mimetype || 'audio/mpeg',
+                seconds: rawSeconds,
+                waveform: rawWaveform
+              }
           zapoContent = {
             type: 'audio',
-            media,
-            mimetype: content.mimetype || (content.ptt ? 'audio/ogg; codecs=opus' : 'audio/mpeg'),
-            ptt: Boolean(content.ptt),
-            ...(content.seconds !== undefined ? { seconds: Number(content.seconds) } : {}),
+            media: audioData.media,
+            mimetype: audioData.mimetype,
+            ptt: isPtt,
+            ...(audioData.seconds !== undefined ? { seconds: audioData.seconds } : {}),
+            ...(audioData.waveform ? { waveform: audioData.waveform } : {}),
             ...(contextInfo ? { contextInfo } : {})
           }
-          syntheticMessage = { audioMessage: { mimetype: zapoContent.mimetype, ptt: Boolean(content.ptt) } }
+          syntheticMessage = {
+            audioMessage: {
+              mimetype: zapoContent.mimetype,
+              ptt: isPtt,
+              ...(audioData.seconds !== undefined ? { seconds: audioData.seconds } : {}),
+              ...(audioData.waveform ? { waveform: audioData.waveform } : {})
+            }
+          }
         } else if (content.sticker !== undefined) {
           const media = await resolveMediaInput(content.sticker)
           zapoContent = {
@@ -1296,8 +1836,15 @@ export function makeWASocket(connectionOptions: any = {}) {
           syntheticMessage = { extendedTextMessage: { text: content.text } }
         } else {
           // Raw Proto.IMessage passthrough
-          zapoContent = content
-          syntheticMessage = content
+          zapoContent = unwrapButtonEnvelope(content)
+          const sanitizedNodes = sanitizeAdditionalNodesForMessage(to, zapoContent, options.additionalNodes)
+          if (sanitizedNodes.length) {
+            sendOpts.customNodes = sanitizedNodes
+          }
+          if (options.additionalAttributes) {
+            sendOpts.additionalAttributes = options.additionalAttributes
+          }
+          syntheticMessage = zapoContent
         }
       } else if (typeof content === 'string') {
         zapoContent = { type: 'text', text: content }
