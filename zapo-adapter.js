@@ -1021,8 +1021,6 @@ export function makeWASocket(connectionOptions = {}) {
     }
   }
 
-  syncIdentityFromClient()
-
   let wsReadyState = 0 // 0=CONNECTING, 1=OPEN, 3=CLOSED
 
   const wsShim = {
@@ -1574,6 +1572,8 @@ export function makeWASocket(connectionOptions = {}) {
       await client.disconnect().catch(() => {})
     }
   }
+
+  syncIdentityFromClient()
 
   // --- Wire zapo-js events -> Baileys events ---
 
