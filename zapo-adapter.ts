@@ -1741,6 +1741,111 @@ export function makeWASocket(connectionOptions: any = {}) {
               selectableOptionsCount: zapoContent.selectableCount
             }
           }
+        } else if (Array.isArray(content.album)) {
+          const items = content.album.filter((it: any) => it && typeof it === 'object' && (it.image !== undefined || it.video !== undefined))
+          if (items.length === 0) {
+            throw new Error('album message requires at least one image or video item')
+          }
+          const hasAnyItemCaption = items.some((it: any) => it.caption !== undefined && it.caption !== '')
+          if (items.length === 1) {
+            const single = items[0]
+            const singleCaption = single.caption !== undefined
+              ? String(single.caption)
+              : (content.caption !== undefined ? String(content.caption) : undefined)
+            return await sock.sendMessage(
+              to,
+              {
+                ...single,
+                ...(singleCaption !== undefined ? { caption: singleCaption } : {})
+              },
+              options
+            )
+          }
+
+          const expectedImageCount = items.filter((it: any) => it.image !== undefined).length
+          const expectedVideoCount = items.filter((it: any) => it.video !== undefined).length
+          const associationType = proto.MessageAssociation?.AssociationType?.MEDIA_ALBUM ?? 1
+          const albumDelayMs = options.delay !== undefined && Number.isFinite(Number(options.delay))
+            ? Math.max(0, Number(options.delay))
+            : 300
+
+          const parentPayload = {
+            albumMessage: {
+              expectedImageCount,
+              expectedVideoCount
+            },
+            messageContextInfo: {
+              messageSecret: crypto.randomBytes(32)
+            }
+          }
+          const parentRes = await client.message.send(to, parentPayload, sendOpts)
+          const parentId = parentRes?.id || options.messageId || generateMessageID()
+          const parentKey = {
+            remoteJid: to,
+            fromMe: true,
+            id: parentId
+          }
+
+          for (let idx = 0; idx < items.length; idx++) {
+            const item = items[idx]
+            const itemCaption = item.caption !== undefined
+              ? String(item.caption)
+              : (idx === 0 && !hasAnyItemCaption && content.caption !== undefined ? String(content.caption) : undefined)
+
+            const mediaPayload = item.image !== undefined
+              ? {
+                  image: item.image,
+                  ...(item.mimetype ? { mimetype: item.mimetype } : {}),
+                  ...(itemCaption !== undefined ? { caption: itemCaption } : {}),
+                  ...(item.jpegThumbnail ? { jpegThumbnail: item.jpegThumbnail } : {})
+                }
+              : {
+                  video: item.video,
+                  ...(item.mimetype ? { mimetype: item.mimetype } : {}),
+                  ...(itemCaption !== undefined ? { caption: itemCaption } : {}),
+                  ...(item.gifPlayback ? { gifPlayback: true } : {}),
+                  ...(item.jpegThumbnail ? { jpegThumbnail: item.jpegThumbnail } : {})
+                }
+
+            const uploadedMedia = await prepareWAMessageMedia(mediaPayload, {
+              upload: sock.waUploadToServer
+            })
+
+            const childMessage = {
+              ...uploadedMedia,
+              messageContextInfo: {
+                messageSecret: crypto.randomBytes(32),
+                messageAssociation: {
+                  associationType,
+                  parentMessageKey: parentKey
+                }
+              }
+            }
+
+            const childCtx = buildContextInfoFromOptions(item, {})
+            const childSendOpts = {
+              id: generateMessageID(),
+              ...(childCtx ? { contextInfo: childCtx } : {}),
+              ...(Array.isArray(item.mentions) && item.mentions.length ? { mentions: item.mentions } : {}),
+              ...(options.ephemeralExpiration !== undefined ? { expirationSeconds: Number(options.ephemeralExpiration) } : {})
+            }
+
+            await client.message.send(to, childMessage, childSendOpts)
+            if (albumDelayMs > 0 && idx < items.length - 1) {
+              await delay(albumDelayMs)
+            }
+          }
+
+          return {
+            key: parentKey,
+            message: {
+              albumMessage: {
+                expectedImageCount,
+                expectedVideoCount
+              }
+            },
+            messageTimestamp: Math.floor(Date.now() / 1000)
+          }
         } else if (
           (Array.isArray(content.nativeFlow) && content.nativeFlow.length > 0) ||
           (Array.isArray(content.interactiveButtons) && content.interactiveButtons.length > 0) ||
