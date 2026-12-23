@@ -333,9 +333,60 @@ export function getDevice(id) {
   return 'android'
 }
 
+const IGNORED_META_KEYS = new Set([
+  'messageContextInfo',
+  'senderKeyDistributionMessage',
+  'fastRatchetKeySenderKeyDistributionMessage',
+  '$$unknownFieldCount'
+])
+
+const INTERNAL_SYNC_PROTOCOL_TYPES = new Set([
+  4,  // EPHEMERAL_SYNC_RESPONSE
+  5,  // HISTORY_SYNC_NOTIFICATION
+  6,  // APP_STATE_SYNC_KEY_SHARE
+  7,  // APP_STATE_SYNC_KEY_REQUEST
+  8,  // MSG_FANOUT_BACKFILL_REQUEST
+  9,  // INITIAL_SECURITY_NOTIFICATION_SETTING_SYNC
+  10, // APP_STATE_FATAL_EXCEPTION_NOTIFICATION
+  16, // PEER_DATA_OPERATION_REQUEST_MESSAGE
+  17, // PEER_DATA_OPERATION_REQUEST_RESPONSE_MESSAGE
+  20, // MEDIA_NOTIFY_MESSAGE
+  21, // CLOUD_API_THREAD_CONTROL_NOTIFICATION
+  22, // LID_MIGRATION_MAPPING_SYNC
+  37, // COEX_STATE_SYNC
+  40, // SHARED_DEVICE_CONTACT_HASH_KEY_SHARE
+  41, // SHARED_DEVICE_CONTACT_HASH_KEY_REQUEST
+  42, // GROUP_ROOT_KEY_REQUEST
+  44  // GROUP_ROOT_KEY_SHARE
+])
+
+function toPlainMessageObject(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const out = {}
+  for (const key of Object.keys(raw)) {
+    if (key === '$$unknownFieldCount') continue
+    const val = raw[key]
+    if (val !== null && val !== undefined) out[key] = val
+  }
+  return out
+}
+
+function shouldForwardIncomingMessage(msgObj) {
+  if (!msgObj || typeof msgObj !== 'object') return false
+  const contentKeys = Object.keys(msgObj).filter(k => !IGNORED_META_KEYS.has(k))
+  if (contentKeys.length === 0) return false
+  if (contentKeys.length === 1 && contentKeys[0] === 'protocolMessage') {
+    const pType = msgObj.protocolMessage?.type
+    if (typeof pType === 'number' && INTERNAL_SYNC_PROTOCOL_TYPES.has(pType)) {
+      return false
+    }
+  }
+  return true
+}
+
 export function getContentType(message) {
   if (!message || typeof message !== 'object') return undefined
-  return zapoGetContentType(message) || Object.keys(message).find(k => k !== 'messageContextInfo' && k !== 'senderKeyDistributionMessage')
+  return zapoGetContentType(message) || Object.keys(message).find(k => !IGNORED_META_KEYS.has(k) && message[k] !== null && message[k] !== undefined)
 }
 
 export function normalizeMessageContent(message) {
@@ -1582,6 +1633,9 @@ export function makeWASocket(connectionOptions = {}) {
         rememberLidPair(k.participant, k.participantAlt)
         rememberLidPair(k.participantAlt, k.participant)
       }
+      if (!k.remoteJid || !k.id) return
+      const plainMsg = toPlainMessageObject(event.message)
+      if (!shouldForwardIncomingMessage(plainMsg)) return
       const webMsg = {
         key: {
           remoteJid: k.remoteJid,
@@ -1591,9 +1645,9 @@ export function makeWASocket(connectionOptions = {}) {
           ...(k.remoteJidAlt ? { remoteJidAlt: k.remoteJidAlt } : {}),
           ...(k.participantAlt ? { participantAlt: k.participantAlt } : {})
         },
-        message: event.message || {},
+        message: plainMsg,
         messageTimestamp: event.timestampSeconds || Math.floor(Date.now() / 1000),
-        pushName: event.pushName || undefined,
+        pushName: event.pushName || (k.fromMe ? sock.user?.name : undefined) || undefined,
         ...(k.participant ? { participant: k.participant } : {})
       }
       ev.emit('messages.upsert', {
