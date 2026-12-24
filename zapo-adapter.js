@@ -37,7 +37,15 @@ import {
   buildDeviceJid,
   WA_BROWSERS
 } from 'zapo-js-core'
-import { createZapoStore, createZapoFileBackend } from './zapo-store.js'
+import {
+  createZapoStore,
+  createZapoFileBackend,
+  createZapoSqliteStore,
+  createZapoSqliteBackend,
+  createSqliteStore,
+  openSqliteConnection,
+  ensureSqliteMigrations
+} from './zapo-store.js'
 
 export {
   WaClient,
@@ -67,7 +75,12 @@ export {
   isHostedDeviceJid,
   buildDeviceJid,
   createZapoStore,
-  createZapoFileBackend
+  createZapoFileBackend,
+  createZapoSqliteStore,
+  createZapoSqliteBackend,
+  createSqliteStore,
+  openSqliteConnection,
+  ensureSqliteMigrations
 }
 
 export const S_WHATSAPP_NET = 's.whatsapp.net'
@@ -1586,13 +1599,10 @@ export async function fetchLatestBaileysVersion() {
 let _sharedZapoStore = null
 let _sharedSessionDir = './sessions'
 const _authStateStoreMap = new WeakMap()
+const _authStateSessionMap = new WeakMap()
 
-export async function useMultiFileAuthState(sessionDir = './sessions') {
-  _sharedSessionDir = sessionDir
-  const zapoStore = createZapoStore(sessionDir)
-  _sharedZapoStore = zapoStore
-
-  const existingCreds = zapoStore.getCredentials('default')
+function buildBaileysAuthState(zapoStore, sessionId = 'default') {
+  const existingCreds = zapoStore.getCredentials(sessionId)
   const creds = {
     registered: Boolean(existingCreds?.meJid),
     me: existingCreds?.meJid
@@ -1612,14 +1622,37 @@ export async function useMultiFileAuthState(sessionDir = './sessions') {
     }
   }
   _authStateStoreMap.set(state, zapoStore)
+  _authStateSessionMap.set(state, sessionId)
 
   return {
     state,
     saveCreds: async () => {
-      await zapoStore.flush('default').catch(() => {})
+      await zapoStore.flush(sessionId).catch(() => {})
     },
     zapoStore
   }
+}
+
+export async function useMultiFileAuthState(sessionDir = './sessions', options = {}) {
+  _sharedSessionDir = sessionDir
+  const sessionId = String(options?.sessionId || 'default')
+  const zapoStore = createZapoStore(sessionDir, options)
+  _sharedZapoStore = zapoStore
+  if (typeof zapoStore.init === 'function') {
+    await zapoStore.init(sessionId)
+  }
+  return buildBaileysAuthState(zapoStore, sessionId)
+}
+
+export async function useSqliteAuthState(dbPath = './sessions/zapo-store.sqlite', options = {}) {
+  const sessionId = String(options?.sessionId || 'default')
+  const zapoStore = createZapoSqliteStore(dbPath, options)
+  _sharedZapoStore = zapoStore
+  if (typeof dbPath === 'string' && dbPath !== ':memory:') {
+    _sharedSessionDir = zapoStore.sessionDir
+  }
+  await zapoStore.init(sessionId)
+  return buildBaileysAuthState(zapoStore, sessionId)
 }
 
 function mapGroupMetadataToBaileys(meta) {
@@ -2133,8 +2166,9 @@ function buildStubMessageFromGroupEvent(event) {
  */
 export function makeWASocket(connectionOptions = {}) {
   const authMappedStore = connectionOptions.auth ? _authStateStoreMap.get(connectionOptions.auth) : null
+  const authMappedSessionId = connectionOptions.auth ? _authStateSessionMap.get(connectionOptions.auth) : null
   const zapoStore = connectionOptions.zapoStore || authMappedStore || _sharedZapoStore || createZapoStore(_sharedSessionDir)
-  const sessionId = connectionOptions.sessionId || 'default'
+  const sessionId = connectionOptions.sessionId || authMappedSessionId || 'default'
 
   const versionStr = Array.isArray(connectionOptions.version)
     ? connectionOptions.version.join('.')
