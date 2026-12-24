@@ -529,11 +529,45 @@ export async function toBuffer(stream) {
   if (!stream) return Buffer.alloc(0)
   if (Buffer.isBuffer(stream)) return stream
   if (stream instanceof Uint8Array) return Buffer.from(stream.buffer, stream.byteOffset, stream.byteLength)
-  const chunks = []
-  for await (const chunk of stream) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+  if (ArrayBuffer.isView(stream)) return Buffer.from(stream.buffer, stream.byteOffset, stream.byteLength)
+  if (stream instanceof ArrayBuffer || (typeof SharedArrayBuffer !== 'undefined' && stream instanceof SharedArrayBuffer)) {
+    return Buffer.from(stream)
   }
-  return Buffer.concat(chunks)
+  if (typeof stream.getReader === 'function') {
+    const reader = stream.getReader()
+    const chunks = []
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (value !== undefined && value !== null) {
+          chunks.push(Buffer.isBuffer(value) ? value : Buffer.from(value))
+        }
+      }
+    } finally {
+      reader.releaseLock?.()
+    }
+    return Buffer.concat(chunks)
+  }
+  if (typeof stream[Symbol.asyncIterator] === 'function') {
+    const chunks = []
+    for await (const chunk of stream) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+    }
+    return Buffer.concat(chunks)
+  }
+  if (typeof stream.on === 'function' && typeof stream.pipe === 'function') {
+    return await new Promise((resolve, reject) => {
+      const chunks = []
+      stream.on('data', (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)))
+      stream.once('end', () => resolve(Buffer.concat(chunks)))
+      stream.once('error', reject)
+    })
+  }
+  if (typeof stream.arrayBuffer === 'function') {
+    return Buffer.from(await stream.arrayBuffer())
+  }
+  throw new Error(`Unsupported stream type in toBuffer: ${Object.prototype.toString.call(stream)}`)
 }
 
 export async function encryptedStream(inputStream, mediaType = 'sticker', options = {}) {
@@ -648,32 +682,92 @@ export async function downloadMediaMessage(message, type = 'buffer', options = {
   return await toBuffer(stream)
 }
 
-async function resolveMediaInput(input) {
+function isBufferLikeView(val) {
+  return Boolean(val && typeof val === 'object' && ArrayBuffer.isView(val))
+}
+
+function isPipeableReadable(val) {
+  return Boolean(val && typeof val === 'object' && typeof val.pipe === 'function')
+}
+
+async function resolveMediaInput(input, depth = 0) {
+  if (depth > 4) {
+    throw new Error('Media input nesting exceeded maximum depth')
+  }
   if (input === null || input === undefined) return null
   if (Buffer.isBuffer(input)) return input
   if (input instanceof Uint8Array) return Buffer.from(input.buffer, input.byteOffset, input.byteLength)
-  if (input instanceof ArrayBuffer) return Buffer.from(input)
-  if (input instanceof Readable) return input
-  if (typeof input === 'object' && typeof input.url === 'string') {
-    const urlStr = input.url
-    if (/^https?:\/\//i.test(urlStr)) {
-      const res = await fetch(urlStr)
-      if (!res.ok) throw new Error(`Failed to fetch media URL (${res.status}): ${urlStr}`)
+  if (isBufferLikeView(input)) return Buffer.from(input.buffer, input.byteOffset, input.byteLength)
+  if (input instanceof ArrayBuffer || (typeof SharedArrayBuffer !== 'undefined' && input instanceof SharedArrayBuffer)) {
+    return Buffer.from(input)
+  }
+  if (input instanceof Readable || isPipeableReadable(input)) return input
+  if (typeof input === 'object') {
+    if (typeof input.getReader === 'function' || typeof input[Symbol.asyncIterator] === 'function') {
+      return await toBuffer(input)
+    }
+    if (typeof input.arrayBuffer === 'function') {
+      return Buffer.from(await input.arrayBuffer())
+    }
+    if (input.type === 'Buffer' && input.data !== undefined) {
+      return typeof input.data === 'string'
+        ? Buffer.from(input.data, 'base64')
+        : Buffer.from(input.data)
+    }
+    if (input instanceof URL) {
+      if (input.protocol === 'file:') return await fs.promises.readFile(input)
+      const res = await fetch(input.toString())
+      if (!res.ok) throw new Error(`Failed to fetch media URL (${res.status}): ${input}`)
       return Buffer.from(await res.arrayBuffer())
     }
-    if (urlStr.startsWith('file://')) {
-      return await fs.promises.readFile(new URL(urlStr))
+    if (input.url !== undefined && input.url !== null) {
+      if (typeof input.url === 'string') {
+        const urlStr = input.url
+        if (/^https?:\/\//i.test(urlStr)) {
+          const res = await fetch(urlStr)
+          if (!res.ok) throw new Error(`Failed to fetch media URL (${res.status}): ${urlStr}`)
+          return Buffer.from(await res.arrayBuffer())
+        }
+        if (urlStr.startsWith('data:')) {
+          const base64 = urlStr.split(',')[1] || ''
+          return Buffer.from(base64, 'base64')
+        }
+        if (urlStr.startsWith('file://')) {
+          return await fs.promises.readFile(new URL(urlStr))
+        }
+        return await fs.promises.readFile(urlStr)
+      }
+      if (input.url instanceof URL) {
+        if (input.url.protocol === 'file:') return await fs.promises.readFile(input.url)
+        const res = await fetch(input.url.toString())
+        if (!res.ok) throw new Error(`Failed to fetch media URL (${res.status}): ${input.url}`)
+        return Buffer.from(await res.arrayBuffer())
+      }
+      return await resolveMediaInput(input.url, depth + 1)
     }
-    return await fs.promises.readFile(urlStr)
-  }
-  if (typeof input === 'object' && input.url instanceof URL) {
-    if (input.url.protocol === 'file:') return await fs.promises.readFile(input.url)
-    const res = await fetch(input.url.toString())
-    if (!res.ok) throw new Error(`Failed to fetch media URL (${res.status}): ${input.url}`)
-    return Buffer.from(await res.arrayBuffer())
-  }
-  if (typeof input === 'object' && input.stream) {
-    return await toBuffer(input.stream)
+    if (input.stream !== undefined && input.stream !== null) {
+      return await toBuffer(input.stream)
+    }
+    if (input.buffer !== undefined && input.buffer !== null) {
+      return await resolveMediaInput(input.buffer, depth + 1)
+    }
+    if (input.data !== undefined && input.data !== null) {
+      return typeof input.data === 'string' && !/^[./\\]|^[a-zA-Z]:/.test(input.data)
+        ? Buffer.from(input.data, 'base64')
+        : await resolveMediaInput(input.data, depth + 1)
+    }
+    if (typeof input.base64 === 'string') {
+      const clean = input.base64.startsWith('data:') ? (input.base64.split(',')[1] || '') : input.base64
+      return Buffer.from(clean, 'base64')
+    }
+    const pathProp = input.encFilePath ?? input.filePath ?? input.path ?? input.file
+    if (typeof pathProp === 'string' && pathProp.length > 0) {
+      return await resolveMediaInput(pathProp, depth + 1)
+    }
+    const nested = input.media ?? input.image ?? input.video ?? input.audio ?? input.document ?? input.sticker
+    if (nested !== undefined && nested !== null) {
+      return await resolveMediaInput(nested, depth + 1)
+    }
   }
   if (typeof input === 'string') {
     if (/^https?:\/\//i.test(input)) {
@@ -684,6 +778,9 @@ async function resolveMediaInput(input) {
     if (input.startsWith('data:')) {
       const base64 = input.split(',')[1] || ''
       return Buffer.from(base64, 'base64')
+    }
+    if (input.startsWith('file://')) {
+      return await fs.promises.readFile(new URL(input))
     }
     return await fs.promises.readFile(input)
   }
@@ -1741,7 +1838,22 @@ export function makeWASocket(connectionOptions = {}) {
     },
 
     async waUploadToServer(mediaSource, opts = {}) {
-      const resolved = await resolveMediaInput(mediaSource)
+      let resolved = await resolveMediaInput(mediaSource)
+      if (resolved === null || resolved === undefined) {
+        throw new Error('waUploadToServer received empty media source (null/undefined)')
+      }
+      if (ArrayBuffer.isView(resolved) && !(resolved instanceof Uint8Array)) {
+        resolved = Buffer.from(resolved.buffer, resolved.byteOffset, resolved.byteLength)
+      } else if (!(resolved instanceof Uint8Array) && typeof resolved !== 'string' && !isPipeableReadable(resolved)) {
+        if (typeof resolved === 'object' && (typeof resolved.getReader === 'function' || typeof resolved[Symbol.asyncIterator] === 'function' || typeof resolved.arrayBuffer === 'function')) {
+          resolved = await toBuffer(resolved)
+        } else {
+          const desc = typeof resolved === 'object'
+            ? `object(${Object.keys(resolved).slice(0, 6).join(',')})`
+            : typeof resolved
+          throw new Error(`waUploadToServer received unsupported media source type: ${desc}`)
+        }
+      }
       const rawType = opts.mediaType || 'image'
       const validTypes = ['image', 'video', 'audio', 'document', 'sticker', 'ptv', 'gif', 'ptt']
       const uploadType = validTypes.includes(rawType) ? rawType : 'document'
