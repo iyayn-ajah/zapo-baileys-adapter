@@ -651,7 +651,9 @@ export async function encryptedStream(inputStream: any, mediaType: any = 'sticke
     mediaKey: Buffer.from(mediaKey),
     macKey: Buffer.from(macKey),
     encFilePath,
-    ...(originalFilePath ? { originalFilePath } : {}),
+    encBodyPath: encFilePath,
+    filePath: encFilePath,
+    ...(originalFilePath ? { originalFilePath, bodyPath: originalFilePath } : {}),
     fileEncSha256,
     fileSha256,
     fileLength,
@@ -1939,17 +1941,40 @@ export function makeWASocket(connectionOptions: any = {}) {
     async waUploadToServer(mediaSource: any, opts: any = {}) {
       let source = mediaSource
       if (source === null || source === undefined) {
-        source = opts?.encFilePath ?? opts?.filePath ?? opts?.originalFilePath ?? opts?.media ?? opts?.buffer ?? opts?.stream ?? null
+        source = opts?.encFilePath
+          ?? opts?.encBodyPath
+          ?? opts?.filePath
+          ?? opts?.originalFilePath
+          ?? opts?.bodyPath
+          ?? opts?.mediaPath
+          ?? opts?.path
+          ?? opts?.file
+          ?? opts?.media
+          ?? opts?.document
+          ?? opts?.image
+          ?? opts?.video
+          ?? opts?.audio
+          ?? opts?.sticker
+          ?? opts?.buffer
+          ?? opts?.stream
+          ?? (opts?.data !== undefined && opts?.data !== null ? { data: opts.data } : null)
+          ?? (typeof opts?.base64 === 'string' && opts.base64.length > 0 ? { base64: opts.base64 } : null)
+          ?? opts?.url
+          ?? null
       }
 
-      const rawType = opts.mediaType || 'image'
+      const rawType = opts?.mediaType || 'image'
       const validTypes = ['image', 'video', 'audio', 'document', 'sticker', 'ptv', 'gif', 'ptt']
       const uploadType = validTypes.includes(rawType) ? rawType : 'document'
 
       const encPathCandidate = typeof source === 'string'
         ? source
-        : (source && typeof source === 'object' && typeof source.encFilePath === 'string' ? source.encFilePath : null)
-      let uploadMediaKey = opts.mediaKey ? ensureUint8(opts.mediaKey) : undefined
+        : (source && typeof source === 'object'
+            ? (typeof source.encFilePath === 'string'
+                ? source.encFilePath
+                : (typeof source.encBodyPath === 'string' ? source.encBodyPath : null))
+            : null)
+      let uploadMediaKey = opts?.mediaKey ? ensureUint8(opts.mediaKey) : undefined
       let resolved: any
 
       if (encPathCandidate && _encryptedTempMeta.has(path.resolve(encPathCandidate))) {
@@ -1977,7 +2002,11 @@ export function makeWASocket(connectionOptions: any = {}) {
       }
 
       if (resolved === null || resolved === undefined) {
-        throw new Error(`waUploadToServer received empty media source (null/undefined) for mediaType="${uploadType}"`)
+        const sourceType = mediaSource === null ? 'null' : typeof mediaSource
+        const optsKeys = opts && typeof opts === 'object' ? Object.keys(opts).join(',') : ''
+        throw new Error(
+          `waUploadToServer received empty media source (null/undefined) for rawMediaType="${String(opts?.mediaType)}" uploadType="${uploadType}" sourceType=${sourceType} optsKeys=[${optsKeys}]`
+        )
       }
       if (ArrayBuffer.isView(resolved) && !(resolved instanceof Uint8Array)) {
         resolved = Buffer.from(resolved.buffer, resolved.byteOffset, resolved.byteLength)
