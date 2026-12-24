@@ -14,7 +14,51 @@ import {
   WaThreadMemoryStore,
   WaMessageMemoryStore
 } from 'zapo-js-core/store'
+import {
+  createSqliteStore,
+  openSqliteConnection,
+  ensureSqliteMigrations
+} from '@zapo-js/store-sqlite'
+
 export * from 'zapo-js-core/store'
+export {
+  createSqliteStore,
+  openSqliteConnection,
+  ensureSqliteMigrations
+}
+
+const SQLITE_PERSISTENT_PROVIDERS = Object.freeze({
+  auth: 'sqlite',
+  signal: 'sqlite',
+  preKey: 'sqlite',
+  session: 'sqlite',
+  identity: 'sqlite',
+  senderKey: 'sqlite',
+  appState: 'sqlite',
+  privacyToken: 'sqlite',
+  messages: 'sqlite',
+  threads: 'sqlite',
+  contacts: 'sqlite'
+})
+
+const SQLITE_CACHE_PROVIDERS = Object.freeze({
+  retry: 'sqlite',
+  groupMetadata: 'sqlite',
+  chatMetadata: 'sqlite',
+  deviceList: 'sqlite',
+  messageSecret: 'sqlite'
+})
+
+const DEFAULT_CACHE_LAYER = Object.freeze({
+  session: true,
+  identity: true,
+  senderKey: true,
+  privacyToken: true
+})
+
+const LID_TABLE_NAME = 'zapo_lid_mappings'
+const DEFAULT_SQLITE_FILENAME = 'zapo-store.sqlite'
+const SQLITE_EXT_RE = /\.(sqlite3?|db)$/i
 
 function encodeValue(val) {
   if (val === null || val === undefined) return val
@@ -103,6 +147,31 @@ function wrapMutatingMethods(instance, methods, onMutate) {
   return instance
 }
 
+function resolveSqlitePaths(dbPathOrOptions, extraOptions = {}) {
+  const opts = typeof dbPathOrOptions === 'string'
+    ? { ...extraOptions, path: dbPathOrOptions }
+    : { ...extraOptions, ...(dbPathOrOptions || {}) }
+
+  const rawPath = opts.path || path.join('./sessions', DEFAULT_SQLITE_FILENAME)
+  if (rawPath === ':memory:') {
+    return { opts, dbPath: ':memory:', sessionDir: ':memory:' }
+  }
+
+  const abs = path.resolve(process.cwd(), rawPath)
+  let isDir = false
+  try {
+    isDir = fs.existsSync(abs) && fs.statSync(abs).isDirectory()
+  } catch {
+    isDir = false
+  }
+
+  const treatAsDir = isDir || !SQLITE_EXT_RE.test(path.basename(abs))
+  const dbPath = treatAsDir ? path.join(abs, DEFAULT_SQLITE_FILENAME) : abs
+  const sessionDir = path.dirname(dbPath)
+  fs.mkdirSync(sessionDir, { recursive: true })
+  return { opts, dbPath, sessionDir }
+}
+
 /**
  * Zero-native-dependency persistent file backend for zapo-js.
  * Wraps the official zapo-js in-memory stores with lossless Uint8Array/Map/Set
@@ -124,16 +193,24 @@ export function createZapoFileBackend(sessionDir = './sessions') {
   }
 
   let lidFlushTimer = null
+  const flushLidNow = async () => {
+    if (lidFlushTimer) {
+      clearTimeout(lidFlushTimer)
+      lidFlushTimer = null
+    }
+    try {
+      fs.mkdirSync(resolvedDir, { recursive: true })
+      const tmp = `${lidMapPath}.tmp`
+      await fs.promises.writeFile(tmp, JSON.stringify(lidMappings))
+      await fs.promises.rename(tmp, lidMapPath)
+    } catch {}
+  }
+
   function scheduleLidFlush() {
     if (lidFlushTimer) return
-    lidFlushTimer = setTimeout(async () => {
+    lidFlushTimer = setTimeout(() => {
       lidFlushTimer = null
-      try {
-        fs.mkdirSync(resolvedDir, { recursive: true })
-        const tmp = `${lidMapPath}.tmp`
-        await fs.promises.writeFile(tmp, JSON.stringify(lidMappings))
-        await fs.promises.rename(tmp, lidMapPath)
-      } catch {}
+      flushLidNow().catch(() => {})
     }, 800)
     if (typeof lidFlushTimer.unref === 'function') lidFlushTimer.unref()
   }
@@ -309,17 +386,30 @@ export function createZapoFileBackend(sessionDir = './sessions') {
   }
 
   return {
+    type: 'file',
     backend,
     sessionDir: resolvedDir,
+    dbPath: null,
     getSessionContext,
+    async init() {},
     getCredentials(sessionId = 'default') {
       const ctx = getSessionContext(sessionId)
       return ctx.domains.auth?.store?.credentials ?? ctx.initial?.auth?.credentials
         ? (ctx.domains.auth?.store?.credentials ?? decodeValue(ctx.initial.auth.credentials))
         : null
     },
+    async loadCredentials(sessionId = 'default') {
+      return this.getCredentials(sessionId)
+    },
     async flush(sessionId = 'default') {
       await getSessionContext(sessionId).flushNow()
+      await flushLidNow()
+    },
+    async close() {
+      for (const sessionId of stateBySession.keys()) {
+        await getSessionContext(sessionId).flushNow().catch(() => {})
+      }
+      await flushLidNow()
     },
     getLidMappings() {
       return lidMappings
@@ -342,7 +432,295 @@ export function createZapoFileBackend(sessionDir = './sessions') {
   }
 }
 
-export function createZapoStore(sessionDir = './sessions') {
+/**
+ * Official @zapo-js/store-sqlite backend wrapper with shared connection caching,
+ * WAL mode defaults, and an embedded LID mapping table inside the same SQLite DB.
+ */
+export function createZapoSqliteBackend(dbPathOrOptions = './sessions/zapo-store.sqlite', extraOptions = {}) {
+  const { opts, dbPath, sessionDir } = resolveSqlitePaths(dbPathOrOptions, extraOptions)
+  const useExternalConnection = Boolean(opts.connection)
+  const rawConfig = {
+    ...(useExternalConnection ? { connection: opts.connection } : { path: dbPath }),
+    ...(opts.driver ? { driver: opts.driver } : {}),
+    ...(opts.pragmas ? { pragmas: opts.pragmas } : {}),
+    ...(opts.tableNames ? { tableNames: opts.tableNames } : {}),
+    ...(opts.batchSizes ? { batchSizes: opts.batchSizes } : {}),
+    ...(opts.cacheTtlMs ? { cacheTtlMs: opts.cacheTtlMs } : {}),
+    ...(opts.logger ? { logger: opts.logger } : {}),
+    ...(opts.slowOperationThresholdMs !== undefined ? { slowOperationThresholdMs: opts.slowOperationThresholdMs } : {})
+  }
+
+  const rawBackend = createSqliteStore(rawConfig)
+  const stateBySession = new Map()
+  const credsCache = new Map()
+  const lidMappings = {}
+  const pendingLidWrites = new Map()
+
+  let metaConnPromise = null
+  let metaConn = null
+  let closed = false
+  let lidFlushTimer = null
+  let lidFlushing = false
+
+  const openMetaConnection = async (sessionId = opts.sessionId || 'default') => {
+    if (closed) throw new Error('zapo sqlite store is closed')
+    if (useExternalConnection) {
+      if (!metaConn) {
+        metaConn = opts.connection
+        metaConn.exec(`CREATE TABLE IF NOT EXISTS ${LID_TABLE_NAME} (lid TEXT PRIMARY KEY, pn TEXT NOT NULL, updated_at INTEGER NOT NULL)`)
+      }
+      return metaConn
+    }
+    if (!metaConnPromise) {
+      metaConnPromise = openSqliteConnection({
+        sessionId,
+        path: dbPath,
+        driver: opts.driver,
+        pragmas: opts.pragmas,
+        tableNames: opts.tableNames,
+        slowOperationThresholdMs: opts.slowOperationThresholdMs
+      }, opts.logger).then((conn) => {
+        conn.exec(`CREATE TABLE IF NOT EXISTS ${LID_TABLE_NAME} (lid TEXT PRIMARY KEY, pn TEXT NOT NULL, updated_at INTEGER NOT NULL)`)
+        metaConn = conn
+        return conn
+      }).catch((err) => {
+        metaConnPromise = null
+        throw err
+      })
+    }
+    return metaConnPromise
+  }
+
+  const flushLidNow = async () => {
+    if (lidFlushTimer) {
+      clearTimeout(lidFlushTimer)
+      lidFlushTimer = null
+    }
+    if (lidFlushing || pendingLidWrites.size === 0 || closed) return
+    lidFlushing = true
+    const batch = Array.from(pendingLidWrites.entries())
+    pendingLidWrites.clear()
+    try {
+      const db = await openMetaConnection()
+      const now = Date.now()
+      await db.runInTransaction(() => {
+        for (const [lid, pn] of batch) {
+          db.run(
+            `INSERT INTO ${LID_TABLE_NAME} (lid, pn, updated_at) VALUES (?, ?, ?) ON CONFLICT(lid) DO UPDATE SET pn = excluded.pn, updated_at = excluded.updated_at`,
+            [lid, pn, now]
+          )
+        }
+      })
+    } catch (err) {
+      for (const [lid, pn] of batch) {
+        if (!pendingLidWrites.has(lid)) pendingLidWrites.set(lid, pn)
+      }
+      console.warn('[zapo-store] SQLite LID flush failed:', err?.message || err)
+    } finally {
+      lidFlushing = false
+      if (pendingLidWrites.size > 0 && !closed) scheduleLidFlush()
+    }
+  }
+
+  const scheduleLidFlush = () => {
+    if (lidFlushTimer || closed) return
+    lidFlushTimer = setTimeout(() => {
+      lidFlushTimer = null
+      flushLidNow().catch(() => {})
+    }, 150)
+    if (typeof lidFlushTimer.unref === 'function') lidFlushTimer.unref()
+  }
+
+  function getSessionContext(sessionId = 'default') {
+    const id = String(sessionId || 'default')
+    if (stateBySession.has(id)) return stateBySession.get(id)
+    const ctx = {
+      sessionId: id,
+      filePath: dbPath,
+      dbPath,
+      domains: {},
+      scheduleFlush: scheduleLidFlush,
+      flushNow: async () => {
+        await flushLidNow()
+      },
+      getAuthCredentials: () => credsCache.get(id) || null
+    }
+    stateBySession.set(id, ctx)
+    return ctx
+  }
+
+  const loadCredentials = async (sessionId = 'default') => {
+    const id = String(sessionId || 'default')
+    const ctx = getSessionContext(id)
+    let authStore = ctx.domains.auth?.store
+    if (!authStore) {
+      authStore = rawBackend.stores.auth(id)
+      ctx.domains.auth = { store: authStore }
+    }
+    const creds = await authStore.load()
+    if (creds) credsCache.set(id, creds)
+    else credsCache.delete(id)
+    return creds || null
+  }
+
+  const loadLidMappings = async () => {
+    const db = await openMetaConnection()
+    const rows = db.all(`SELECT lid, pn FROM ${LID_TABLE_NAME}`)
+    for (const row of rows) {
+      if (row?.lid && row?.pn && !pendingLidWrites.has(row.lid)) {
+        lidMappings[row.lid] = String(row.pn)
+      }
+    }
+    return lidMappings
+  }
+
+  const wrappedStores = {}
+  for (const [domain, factory] of Object.entries(rawBackend.stores)) {
+    wrappedStores[domain] = (sessionId) => {
+      const id = String(sessionId || 'default')
+      const ctx = getSessionContext(id)
+      const instance = factory(id)
+      if (domain === 'auth') {
+        const origSave = instance.save.bind(instance)
+        instance.save = async (credentials) => {
+          const res = await origSave(credentials)
+          if (credentials) credsCache.set(id, credentials)
+          return res
+        }
+        const origClear = instance.clear.bind(instance)
+        instance.clear = async () => {
+          const res = await origClear()
+          credsCache.delete(id)
+          return res
+        }
+        const origLoad = instance.load.bind(instance)
+        instance.load = async () => {
+          const creds = await origLoad()
+          if (creds) credsCache.set(id, creds)
+          else credsCache.delete(id)
+          return creds
+        }
+      }
+      ctx.domains[domain] = { store: instance }
+      return instance
+    }
+  }
+
+  const backend = {
+    stores: wrappedStores,
+    caches: rawBackend.caches
+  }
+
+  return {
+    type: 'sqlite',
+    backend,
+    sessionDir,
+    dbPath,
+    getSessionContext,
+    async init(sessionId = 'default') {
+      await openMetaConnection(sessionId)
+      await loadLidMappings()
+      await loadCredentials(sessionId)
+    },
+    getCredentials(sessionId = 'default') {
+      return credsCache.get(String(sessionId || 'default')) || null
+    },
+    loadCredentials,
+    async flush(sessionId = 'default') {
+      await flushLidNow()
+      const ctx = getSessionContext(sessionId)
+      if (ctx.domains.auth?.store && !credsCache.has(ctx.sessionId)) {
+        await loadCredentials(ctx.sessionId).catch(() => {})
+      }
+    },
+    async close() {
+      await flushLidNow()
+      closed = true
+      if (!useExternalConnection && metaConn) {
+        const conn = metaConn
+        metaConn = null
+        metaConnPromise = null
+        try { conn.close() } catch {}
+      }
+    },
+    getDriver() {
+      return metaConn?.driver || (opts.driver || 'auto')
+    },
+    getLidMappings() {
+      return lidMappings
+    },
+    storeLidMapping(lid, pn) {
+      if (!lid || !pn) return
+      lidMappings[lid] = pn
+      pendingLidWrites.set(lid, pn)
+      scheduleLidFlush()
+    },
+    storeLidMappingsBatch(pairs = []) {
+      let changed = false
+      for (const pair of pairs) {
+        if (pair?.lid && pair?.pn && lidMappings[pair.lid] !== pair.pn) {
+          lidMappings[pair.lid] = pair.pn
+          pendingLidWrites.set(pair.lid, pair.pn)
+          changed = true
+        }
+      }
+      if (changed) scheduleLidFlush()
+    }
+  }
+}
+
+/**
+ * Creates a full persistent zapo-js store backed by @zapo-js/store-sqlite.
+ * Keeps L1 in-memory caches enabled for hot Signal domains (`session`,
+ * `identity`, `senderKey`, `privacyToken`) while persisting all 11 domains.
+ */
+export function createZapoSqliteStore(dbPathOrOptions = './sessions/zapo-store.sqlite', options = {}) {
+  const sqliteBackend = createZapoSqliteBackend(dbPathOrOptions, options)
+  const useSqliteCaches = Boolean(options?.useSqliteCaches)
+  const store = createStore({
+    backends: { sqlite: sqliteBackend.backend },
+    providers: options?.providers || SQLITE_PERSISTENT_PROVIDERS,
+    cacheProviders: options?.cacheProviders || (useSqliteCaches ? SQLITE_CACHE_PROVIDERS : undefined),
+    cacheLayer: options?.cacheLayer === false ? undefined : (options?.cacheLayer || DEFAULT_CACHE_LAYER),
+    logger: options?.logger
+  })
+
+  const origClose = sqliteBackend.close
+  return {
+    store,
+    ...sqliteBackend,
+    async close() {
+      await store.destroy().catch(() => {})
+      await origClose()
+    }
+  }
+}
+
+function hasLegacyJsonStore(sessionDir) {
+  try {
+    const resolvedDir = path.resolve(process.cwd(), sessionDir)
+    const legacyAuthFile = path.join(resolvedDir, 'zapo-store-default.json')
+    const sqliteFile = path.join(resolvedDir, DEFAULT_SQLITE_FILENAME)
+    return fs.existsSync(legacyAuthFile) && !fs.existsSync(sqliteFile)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Creates a persistent zapo-js store.
+ * Defaults to `@zapo-js/store-sqlite` (`<sessionDir>/zapo-store.sqlite`) unless
+ * `options.backend === 'file'` or a legacy `zapo-store-default.json` session
+ * already exists without a SQLite database (to preserve existing logins).
+ */
+export function createZapoStore(sessionDir = './sessions', options = {}) {
+  const mode = options?.backend || 'auto'
+  const shouldUseFile = mode === 'file' || (mode === 'auto' && hasLegacyJsonStore(sessionDir))
+
+  if (!shouldUseFile) {
+    return createZapoSqliteStore(sessionDir, options)
+  }
+
   const fileBackend = createZapoFileBackend(sessionDir)
   const store = createStore({
     backends: { file: fileBackend.backend },
@@ -361,8 +739,13 @@ export function createZapoStore(sessionDir = './sessions') {
     }
   })
 
+  const origClose = fileBackend.close
   return {
     store,
-    ...fileBackend
+    ...fileBackend,
+    async close() {
+      await origClose()
+      await store.destroy().catch(() => {})
+    }
   }
 }
