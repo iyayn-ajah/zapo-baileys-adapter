@@ -1862,17 +1862,22 @@ export function makeWASocket(connectionOptions: any = {}) {
     ? connectionOptions.version.join('.')
     : (typeof connectionOptions.version === 'string' ? connectionOptions.version : undefined)
 
-  const defaultQueryTimeoutMs = connectionOptions.defaultQueryTimeoutMs
+  const positiveTimeout = (val: any, fallback: number) => {
+    const n = Number(val)
+    return Number.isFinite(n) && n > 0 ? n : fallback
+  }
+  const queryTimeoutFallback = connectionOptions.defaultQueryTimeoutMs === 0 ? 60000 : 30000
+  const defaultQueryTimeoutMs = positiveTimeout(connectionOptions.defaultQueryTimeoutMs, queryTimeoutFallback)
   const client = new WaClient(
     {
       store: zapoStore.store,
       sessionId,
       version: versionStr,
-      connectTimeoutMs: connectionOptions.connectTimeoutMs || 60000,
-      iqTimeoutMs: connectionOptions.iqTimeoutMs ?? defaultQueryTimeoutMs ?? 30000,
-      nodeQueryTimeoutMs: connectionOptions.nodeQueryTimeoutMs ?? defaultQueryTimeoutMs ?? 30000,
-      signalFetchKeyBundlesTimeoutMs: connectionOptions.signalFetchKeyBundlesTimeoutMs ?? 30000,
-      messageAckTimeoutMs: connectionOptions.messageAckTimeoutMs ?? 20000,
+      connectTimeoutMs: positiveTimeout(connectionOptions.connectTimeoutMs, 60000),
+      iqTimeoutMs: positiveTimeout(connectionOptions.iqTimeoutMs, defaultQueryTimeoutMs),
+      nodeQueryTimeoutMs: positiveTimeout(connectionOptions.nodeQueryTimeoutMs, defaultQueryTimeoutMs),
+      signalFetchKeyBundlesTimeoutMs: positiveTimeout(connectionOptions.signalFetchKeyBundlesTimeoutMs, 30000),
+      messageAckTimeoutMs: positiveTimeout(connectionOptions.messageAckTimeoutMs, 20000),
       markOnlineOnConnect: connectionOptions.markOnlineOnConnect ?? true,
       recoverFromClientTooOld: true,
       history: { enabled: Boolean(connectionOptions.syncFullHistory) },
