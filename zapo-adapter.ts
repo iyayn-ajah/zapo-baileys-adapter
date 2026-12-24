@@ -570,24 +570,101 @@ export async function toBuffer(stream: any): Promise<Buffer> {
   throw new Error(`Unsupported stream type in toBuffer: ${Object.prototype.toString.call(stream)}`)
 }
 
-export async function encryptedStream(inputStream, mediaType = 'sticker', options: any = {}) {
-  const mediaKey = options.mediaKey || await WaMediaCrypto.generateMediaKey()
-  const readable = inputStream instanceof Readable ? inputStream : Readable.from(inputStream)
-  const result = await WaMediaCrypto.encryptReadable(mediaType, mediaKey, readable, options)
-  const metaPromise = result.metadata
+const _encryptedTempMeta = new Map<string, any>()
+const MAX_ENCRYPTED_TEMP_META = 256
+
+function rememberEncryptedTempFile(encFilePath: string, meta: any) {
+  if (!encFilePath) return
+  if (_encryptedTempMeta.size >= MAX_ENCRYPTED_TEMP_META) {
+    const oldestKey = _encryptedTempMeta.keys().next().value
+    if (oldestKey !== undefined) _encryptedTempMeta.delete(oldestKey)
+  }
+  _encryptedTempMeta.set(path.resolve(encFilePath), meta)
+}
+
+export async function encryptedStream(inputStream: any, mediaType: any = 'sticker', options: any = {}) {
+  const resolved = await resolveMediaInput(inputStream)
+  if (resolved === null || resolved === undefined) {
+    throw new Error('encryptedStream received empty media source (null/undefined)')
+  }
+  const mediaKey = options.mediaKey ? ensureUint8(options.mediaKey) : await WaMediaCrypto.generateMediaKey()
+  const { macKey } = WaMediaCrypto.deriveKeys(mediaType, mediaKey)
+  const saveOriginal = Boolean(options.saveOriginalFileIfRequired)
+
+  let plaintextBuf: Buffer | null = null
+  let originalFilePath: string | undefined
+  let readable: Readable
+
+  if (Buffer.isBuffer(resolved) || resolved instanceof Uint8Array || ArrayBuffer.isView(resolved)) {
+    plaintextBuf = Buffer.isBuffer(resolved)
+      ? resolved
+      : Buffer.from(resolved.buffer, resolved.byteOffset, resolved.byteLength)
+    if (saveOriginal) {
+      originalFilePath = path.join(os.tmpdir(), `zapo-orig-${crypto.randomBytes(8).toString('hex')}.bin`)
+      await fs.promises.writeFile(originalFilePath, plaintextBuf)
+    }
+    readable = Readable.from([plaintextBuf])
+  } else if (isPipeableReadable(resolved)) {
+    if (saveOriginal) {
+      plaintextBuf = await toBuffer(resolved)
+      originalFilePath = path.join(os.tmpdir(), `zapo-orig-${crypto.randomBytes(8).toString('hex')}.bin`)
+      await fs.promises.writeFile(originalFilePath, plaintextBuf)
+      readable = Readable.from([plaintextBuf])
+    } else {
+      readable = resolved instanceof Readable ? resolved : Readable.from(resolved)
+    }
+  } else {
+    plaintextBuf = await toBuffer(resolved)
+    if (saveOriginal) {
+      originalFilePath = path.join(os.tmpdir(), `zapo-orig-${crypto.randomBytes(8).toString('hex')}.bin`)
+      await fs.promises.writeFile(originalFilePath, plaintextBuf)
+    }
+    readable = Readable.from([plaintextBuf])
+  }
+
+  const encResult = await WaMediaCrypto.encryptToFile(mediaType, mediaKey, readable, options)
+  const encFilePath = encResult.filePath
+  const fileEncSha256 = Buffer.from(encResult.fileEncSha256)
+  const fileSha256 = Buffer.from(encResult.fileSha256)
+  const fileLength = encResult.plaintextLength
+
+  rememberEncryptedTempFile(encFilePath, {
+    mediaType,
+    mediaKey: Buffer.from(mediaKey),
+    fileEncSha256,
+    fileSha256,
+    fileLength,
+    originalFilePath
+  })
+
+  const metaObj = {
+    fileEncSha256,
+    fileSha256,
+    fileLength,
+    plaintextLength: fileLength,
+    ...(encResult.streamingSidecar ? { streamingSidecar: encResult.streamingSidecar } : {}),
+    ...(encResult.firstFrameSidecar ? { firstFrameSidecar: encResult.firstFrameSidecar } : {})
+  }
+
+  let _cipherstream: Readable | null = null
   return {
     mediaKey: Buffer.from(mediaKey),
-    cipherstream: result.encrypted,
-    get fileEncSha256() {
-      return Buffer.alloc(32)
+    macKey: Buffer.from(macKey),
+    encFilePath,
+    ...(originalFilePath ? { originalFilePath } : {}),
+    fileEncSha256,
+    fileSha256,
+    fileLength,
+    get cipherstream() {
+      if (!_cipherstream) _cipherstream = fs.createReadStream(encFilePath)
+      return _cipherstream
     },
-    metadata: metaPromise,
+    metadata: Promise.resolve(metaObj),
     async resolveHashes() {
-      const meta = await metaPromise
       return {
-        fileEncSha256: Buffer.from(meta.fileEncSha256 || []),
-        fileSha256: Buffer.from(meta.fileSha256 || []),
-        fileLength: meta.fileLength
+        fileEncSha256,
+        fileSha256,
+        fileLength
       }
     }
   }
@@ -760,7 +837,7 @@ async function resolveMediaInput(input: any, depth = 0): Promise<any> {
       const clean = input.base64.startsWith('data:') ? (input.base64.split(',')[1] || '') : input.base64
       return Buffer.from(clean, 'base64')
     }
-    const pathProp = input.encFilePath ?? input.filePath ?? input.path ?? input.file
+    const pathProp = input.encFilePath ?? input.filePath ?? input.originalFilePath ?? input.encBodyPath ?? input.bodyPath ?? input.mediaPath ?? input.path ?? input.file
     if (typeof pathProp === 'string' && pathProp.length > 0) {
       return await resolveMediaInput(pathProp, depth + 1)
     }
@@ -1134,6 +1211,25 @@ export function generateForwardMessageContent(message, forceForward = false) {
   const mtype = getContentType(content)
   if (!mtype || !content[mtype]) return content
   const inner = content[mtype]
+  if (mtype === 'conversation' && typeof inner === 'string') {
+    if (!forceForward) return content
+    const existingExt = content.extendedTextMessage && typeof content.extendedTextMessage === 'object' && !Array.isArray(content.extendedTextMessage)
+      ? content.extendedTextMessage
+      : {}
+    const score = Number(existingExt?.contextInfo?.forwardingScore || 0)
+    delete content.conversation
+    content.extendedTextMessage = {
+      ...existingExt,
+      text: inner,
+      contextInfo: {
+        ...(existingExt.contextInfo || {}),
+        isForwarded: true,
+        forwardingScore: Math.max(1, score + 1)
+      }
+    }
+    return content
+  }
+  if (!inner || typeof inner !== 'object' || Array.isArray(inner)) return content
   const score = Number(inner?.contextInfo?.forwardingScore || 0)
   if (forceForward || score > 0) {
     inner.contextInfo = {
@@ -1841,9 +1937,47 @@ export function makeWASocket(connectionOptions: any = {}) {
     },
 
     async waUploadToServer(mediaSource: any, opts: any = {}) {
-      let resolved = await resolveMediaInput(mediaSource)
+      let source = mediaSource
+      if (source === null || source === undefined) {
+        source = opts?.encFilePath ?? opts?.filePath ?? opts?.originalFilePath ?? opts?.media ?? opts?.buffer ?? opts?.stream ?? null
+      }
+
+      const rawType = opts.mediaType || 'image'
+      const validTypes = ['image', 'video', 'audio', 'document', 'sticker', 'ptv', 'gif', 'ptt']
+      const uploadType = validTypes.includes(rawType) ? rawType : 'document'
+
+      const encPathCandidate = typeof source === 'string'
+        ? source
+        : (source && typeof source === 'object' && typeof source.encFilePath === 'string' ? source.encFilePath : null)
+      let uploadMediaKey = opts.mediaKey ? ensureUint8(opts.mediaKey) : undefined
+      let resolved: any
+
+      if (encPathCandidate && _encryptedTempMeta.has(path.resolve(encPathCandidate))) {
+        const keyPath = path.resolve(encPathCandidate)
+        const meta = _encryptedTempMeta.get(keyPath)
+        _encryptedTempMeta.delete(keyPath)
+        if (!uploadMediaKey && meta.mediaKey) {
+          uploadMediaKey = ensureUint8(meta.mediaKey)
+        }
+        if (meta.originalFilePath && fs.existsSync(meta.originalFilePath)) {
+          resolved = await fs.promises.readFile(meta.originalFilePath)
+        } else {
+          const encBytes = await fs.promises.readFile(keyPath)
+          const decrypted = await WaMediaCrypto.decryptBytes(
+            meta.mediaType || uploadType,
+            meta.mediaKey,
+            encBytes,
+            meta.fileSha256,
+            meta.fileEncSha256
+          )
+          resolved = Buffer.from(decrypted.plaintext)
+        }
+      } else {
+        resolved = await resolveMediaInput(source)
+      }
+
       if (resolved === null || resolved === undefined) {
-        throw new Error('waUploadToServer received empty media source (null/undefined)')
+        throw new Error(`waUploadToServer received empty media source (null/undefined) for mediaType="${uploadType}"`)
       }
       if (ArrayBuffer.isView(resolved) && !(resolved instanceof Uint8Array)) {
         resolved = Buffer.from(resolved.buffer, resolved.byteOffset, resolved.byteLength)
@@ -1857,13 +1991,10 @@ export function makeWASocket(connectionOptions: any = {}) {
           throw new Error(`waUploadToServer received unsupported media source type: ${desc}`)
         }
       }
-      const rawType = opts.mediaType || 'image'
-      const validTypes = ['image', 'video', 'audio', 'document', 'sticker', 'ptv', 'gif', 'ptt']
-      const uploadType = validTypes.includes(rawType) ? rawType : 'document'
       const result = await client.message.upload(resolved, {
         type: uploadType,
         mimetype: opts.mimetype,
-        mediaKey: opts.mediaKey ? ensureUint8(opts.mediaKey) : undefined,
+        mediaKey: uploadMediaKey,
         timeoutMs: opts.timeoutMs
       })
       return {
