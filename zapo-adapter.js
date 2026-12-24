@@ -1484,6 +1484,66 @@ function normalizeNativeFlowMessage(interactiveMsg) {
   }
 }
 
+function normalizeGroupInviteMessage(message) {
+  if (!message || typeof message !== 'object' || !message.groupInviteMessage || typeof message.groupInviteMessage !== 'object') {
+    return message
+  }
+  const inv = { ...message.groupInviteMessage }
+  if (inv.groupJid !== undefined && inv.groupJid !== null) {
+    inv.groupJid = String(inv.groupJid).trim()
+  }
+  if (inv.inviteCode !== undefined && inv.inviteCode !== null) {
+    inv.inviteCode = String(inv.inviteCode).trim()
+  }
+  if (inv.groupName !== undefined && inv.groupName !== null) {
+    inv.groupName = String(inv.groupName)
+  }
+  if (inv.caption !== undefined && inv.caption !== null) {
+    inv.caption = String(inv.caption)
+  }
+  if (inv.inviteExpiration !== undefined && inv.inviteExpiration !== null) {
+    if (typeof inv.inviteExpiration === 'object') {
+      const low = Number(inv.inviteExpiration.low)
+      const high = Number(inv.inviteExpiration.high || 0)
+      if (Number.isFinite(low) && Number.isFinite(high)) {
+        if (high === 0 && (low > 0xffffffff || low < -0x80000000)) {
+          inv.inviteExpiration = Math.floor(low)
+        } else {
+          inv.inviteExpiration = {
+            low: low >>> 0 === low ? low : (low | 0),
+            high: high | 0,
+            unsigned: Boolean(inv.inviteExpiration.unsigned)
+          }
+        }
+      } else {
+        delete inv.inviteExpiration
+      }
+    } else if (typeof inv.inviteExpiration === 'bigint') {
+      inv.inviteExpiration = Number(inv.inviteExpiration)
+    } else {
+      const n = Number(inv.inviteExpiration)
+      if (Number.isFinite(n)) inv.inviteExpiration = Math.floor(n)
+      else delete inv.inviteExpiration
+    }
+  }
+  if (inv.jpegThumbnail !== undefined && inv.jpegThumbnail !== null) {
+    if (typeof inv.jpegThumbnail === 'string') {
+      const clean = inv.jpegThumbnail.startsWith('data:')
+        ? (inv.jpegThumbnail.split(',')[1] || '')
+        : inv.jpegThumbnail
+      inv.jpegThumbnail = clean ? ensureUint8(Buffer.from(clean, 'base64')) : undefined
+    } else if (Buffer.isBuffer(inv.jpegThumbnail) || inv.jpegThumbnail instanceof Uint8Array || ArrayBuffer.isView(inv.jpegThumbnail)) {
+      inv.jpegThumbnail = ensureUint8(inv.jpegThumbnail)
+    }
+    if (!inv.jpegThumbnail || inv.jpegThumbnail.length === 0) delete inv.jpegThumbnail
+  }
+  return { ...message, groupInviteMessage: inv }
+}
+
+function isQueryTimeoutError(err) {
+  return Boolean(err && /query timeout/i.test(String(err.message || err)))
+}
+
 function unwrapButtonEnvelope(message) {
   if (!message || typeof message !== 'object') return message
   let current = message
@@ -1799,12 +1859,17 @@ export function makeWASocket(connectionOptions = {}) {
     ? connectionOptions.version.join('.')
     : (typeof connectionOptions.version === 'string' ? connectionOptions.version : undefined)
 
+  const defaultQueryTimeoutMs = connectionOptions.defaultQueryTimeoutMs
   const client = new WaClient(
     {
       store: zapoStore.store,
       sessionId,
       version: versionStr,
       connectTimeoutMs: connectionOptions.connectTimeoutMs || 60000,
+      iqTimeoutMs: connectionOptions.iqTimeoutMs ?? defaultQueryTimeoutMs ?? 30000,
+      nodeQueryTimeoutMs: connectionOptions.nodeQueryTimeoutMs ?? defaultQueryTimeoutMs ?? 30000,
+      signalFetchKeyBundlesTimeoutMs: connectionOptions.signalFetchKeyBundlesTimeoutMs ?? 30000,
+      messageAckTimeoutMs: connectionOptions.messageAckTimeoutMs ?? 20000,
       markOnlineOnConnect: connectionOptions.markOnlineOnConnect ?? true,
       recoverFromClientTooOld: true,
       history: { enabled: Boolean(connectionOptions.syncFullHistory) },
@@ -1817,6 +1882,10 @@ export function makeWASocket(connectionOptions = {}) {
     },
     createNoopLogger()
   )
+
+  const GROUP_META_TTL_MS = 60_000
+  const groupMetaCache = new Map()
+  const groupMetaInFlight = new Map()
 
   const ev = new EventEmitter()
   ev.setMaxListeners(100)
@@ -2031,14 +2100,23 @@ export function makeWASocket(connectionOptions = {}) {
 
     async relayMessage(jid, message, options = {}) {
       const to = normalizeRecipientJid(String(jid || ''))
-      const normalizedMessage = unwrapButtonEnvelope(message)
+      const normalizedMessage = normalizeGroupInviteMessage(unwrapButtonEnvelope(message))
       const customNodes = sanitizeAdditionalNodesForMessage(to, normalizedMessage, options.additionalNodes)
-      const res = await client.message.send(to, normalizedMessage, {
-        ...(options.messageId ? { id: options.messageId } : {}),
+      const messageId = options.messageId || generateMessageID()
+      const sendOpts = {
+        id: messageId,
         ...(options.additionalAttributes ? { additionalAttributes: options.additionalAttributes } : {}),
         ...(customNodes.length ? { customNodes } : {})
-      })
-      return res?.id || options.messageId || generateMessageID()
+      }
+      let res
+      try {
+        res = await client.message.send(to, normalizedMessage, sendOpts)
+      } catch (err) {
+        if (!isQueryTimeoutError(err)) throw err
+        await delay(500)
+        res = await client.message.send(to, normalizedMessage, sendOpts)
+      }
+      return res?.id || messageId
     },
 
     async sendMessage(jid, content, options = {}) {
@@ -2391,7 +2469,7 @@ export function makeWASocket(connectionOptions = {}) {
           syntheticMessage = { extendedTextMessage: { text: content.text } }
         } else {
           // Raw Proto.IMessage passthrough
-          zapoContent = unwrapButtonEnvelope(content)
+          zapoContent = normalizeGroupInviteMessage(unwrapButtonEnvelope(content))
           const sanitizedNodes = sanitizeAdditionalNodesForMessage(to, zapoContent, options.additionalNodes)
           if (sanitizedNodes.length) {
             sendOpts.customNodes = sanitizedNodes
@@ -2420,22 +2498,56 @@ export function makeWASocket(connectionOptions = {}) {
     },
 
     async groupMetadata(jid) {
-      const meta = await client.group.queryGroupMetadata(jid)
-      const mapped = mapGroupMetadataToBaileys(meta)
-      if (mapped?.participants) {
-        for (const p of mapped.participants) {
-          if (p.lid && p.phoneNumber) rememberLidPair(p.lid, p.phoneNumber)
-        }
+      const key = normalizeRecipientJid(String(jid || ''))
+      const cached = groupMetaCache.get(key)
+      if (cached && (Date.now() - cached.ts) < GROUP_META_TTL_MS) {
+        return cached.data
       }
-      return mapped
+      const inFlight = groupMetaInFlight.get(key)
+      if (inFlight) return await inFlight
+
+      const promise = (async () => {
+        try {
+          let meta
+          try {
+            meta = await client.group.queryGroupMetadata(key)
+          } catch (err) {
+            if (!isQueryTimeoutError(err)) throw err
+            await delay(500)
+            meta = await client.group.queryGroupMetadata(key)
+          }
+          const mapped = mapGroupMetadataToBaileys(meta)
+          if (mapped?.participants) {
+            for (const p of mapped.participants) {
+              if (p.lid && p.phoneNumber) rememberLidPair(p.lid, p.phoneNumber)
+            }
+          }
+          if (mapped) groupMetaCache.set(key, { data: mapped, ts: Date.now() })
+          return mapped
+        } catch (err) {
+          if (cached?.data && isQueryTimeoutError(err)) {
+            return cached.data
+          }
+          throw err
+        } finally {
+          groupMetaInFlight.delete(key)
+        }
+      })()
+
+      groupMetaInFlight.set(key, promise)
+      return await promise
     },
 
     async groupFetchAllParticipating() {
       const list = await client.group.queryAllGroups()
       const out = {}
+      const now = Date.now()
       for (const meta of list || []) {
         const mapped = mapGroupMetadataToBaileys(meta)
-        if (mapped?.id) out[mapped.id] = mapped
+        if (mapped?.id) {
+          out[mapped.id] = mapped
+          groupMetaCache.set(mapped.id, { data: mapped, ts: now })
+        }
       }
       return out
     },
@@ -2816,6 +2928,7 @@ export function makeWASocket(connectionOptions = {}) {
           phoneNumber: p.phoneJid || undefined,
           admin: p.role === 'superadmin' || p.role === 'admin' ? p.role : null
         }))
+        groupMetaCache.delete(normalizeRecipientJid(String(groupJid || '')))
         ev.emit('group-participants.update', {
           id: groupJid,
           participants,
@@ -2834,6 +2947,7 @@ export function makeWASocket(connectionOptions = {}) {
           })
         }
       } else {
+        groupMetaCache.delete(normalizeRecipientJid(String(groupJid || '')))
         const update = { id: groupJid, author: authorJid }
         if (event.subject !== undefined) update.subject = event.subject
         if (event.description !== undefined) update.desc = event.description
