@@ -1814,7 +1814,9 @@ function normalizeGroupInviteMessage(message: any) {
   if (inv.inviteCode !== undefined && inv.inviteCode !== null) {
     inv.inviteCode = String(inv.inviteCode).trim()
   }
-  if (inv.groupName !== undefined && inv.groupName !== null) {
+  if (inv.groupName === null) {
+    delete inv.groupName
+  } else if (inv.groupName !== undefined) {
     inv.groupName = String(inv.groupName)
   }
   if (inv.caption !== undefined && inv.caption !== null) {
@@ -2183,7 +2185,7 @@ export function makeWASocket(connectionOptions: any = {}) {
     const n = Number(val)
     return Number.isFinite(n) && n > 0 ? n : fallback
   }
-  const queryTimeoutFallback = connectionOptions.defaultQueryTimeoutMs === 0 ? 60000 : 30000
+  const queryTimeoutFallback = 30000
   const defaultQueryTimeoutMs = positiveTimeout(connectionOptions.defaultQueryTimeoutMs, queryTimeoutFallback)
   const client = new WaClient(
     {
@@ -2212,6 +2214,38 @@ export function makeWASocket(connectionOptions: any = {}) {
   const GROUP_META_TTL_MS = 60_000
   const groupMetaCache = new Map<string, { data: any; ts: number }>()
   const groupMetaInFlight = new Map<string, Promise<any>>()
+
+  function normalizeGroupKey(jid: any): string {
+    const raw = normalizeRecipientJid(String(jid || ''))
+    return isGroupJid(raw) ? jidNormalizedUser(raw) : raw
+  }
+
+  async function syncCoreGroupMetadataCache(groupJid: string, rawMeta: any): Promise<void> {
+    if (!groupJid || !rawMeta || !isGroupJid(groupJid)) return
+    try {
+      const sessionStore = zapoStore?.store?.session?.(sessionId)
+      const groupMetaStore = sessionStore?.groupMetadata
+      if (!groupMetaStore || typeof groupMetaStore.upsertGroupMetadata !== 'function') return
+      const seen = new Set<string>()
+      const participants: string[] = []
+      for (const p of rawMeta.participants || []) {
+        const candidate = p?.jid || p?.phoneNumber || p?.lid
+        if (candidate && typeof candidate === 'string' && !seen.has(candidate)) {
+          seen.add(candidate)
+          participants.push(candidate)
+        }
+      }
+      await groupMetaStore.upsertGroupMetadata({
+        groupJid,
+        participants,
+        ephemeral: rawMeta.ephemeral,
+        ephemeralTrigger: rawMeta.ephemeralTrigger,
+        updatedAtMs: Date.now()
+      })
+    } catch {
+      // Ignore cache sync errors to avoid disrupting primary flow
+    }
+  }
 
   const ev = new EventEmitter()
   ev.setMaxListeners(100)
@@ -2425,22 +2459,42 @@ export function makeWASocket(connectionOptions: any = {}) {
     },
 
     async relayMessage(jid, message, options: any = {}) {
-      const to = normalizeRecipientJid(String(jid || ''))
+      const to = normalizeGroupKey(jid)
       const normalizedMessage = normalizeGroupInviteMessage(unwrapButtonEnvelope(message))
       const customNodes = sanitizeAdditionalNodesForMessage(to, normalizedMessage, options.additionalNodes)
       const messageId = options.messageId || generateMessageID()
-      const sendOpts = {
+      const sendOpts: Record<string, any> = {
         id: messageId,
         ...(options.additionalAttributes ? { additionalAttributes: options.additionalAttributes } : {}),
         ...(customNodes.length ? { customNodes } : {})
       }
+      if (options.ephemeralExpiration !== undefined) {
+        sendOpts.expirationSeconds = Number(options.ephemeralExpiration)
+      } else if (isGroupJid(to)) {
+        const cachedEphem = Number(groupMetaCache.get(to)?.data?.ephemeralDuration)
+        if (Number.isFinite(cachedEphem) && cachedEphem > 0) {
+          sendOpts.expirationSeconds = cachedEphem
+        } else if (normalizedMessage?.groupInviteMessage) {
+          sendOpts.disableGroupEphemeralAutoInject = true
+        }
+      }
       let res: any
       try {
         res = await client.message.send(to, normalizedMessage, sendOpts)
-      } catch (err) {
+      } catch (err: any) {
         if (!isQueryTimeoutError(err)) throw err
+        console.warn('[zapo-adapter] relayMessage timeout:', {
+          to,
+          messageId,
+          hasGroupInvite: Boolean(normalizedMessage?.groupInviteMessage),
+          message: err?.message || String(err)
+        })
         await delay(500)
-        res = await client.message.send(to, normalizedMessage, sendOpts)
+        res = await client.message.send(to, normalizedMessage, {
+          ...sendOpts,
+          disableGroupEphemeralAutoInject: true,
+          disableDirectEphemeralAutoInject: true
+        })
       }
       return res?.id || messageId
     },
@@ -2829,7 +2883,7 @@ export function makeWASocket(connectionOptions: any = {}) {
     },
 
     async groupMetadata(jid) {
-      const key = normalizeRecipientJid(String(jid || ''))
+      const key = normalizeGroupKey(jid)
       const cached = groupMetaCache.get(key)
       if (cached && (Date.now() - cached.ts) < GROUP_META_TTL_MS) {
         return cached.data
@@ -2853,11 +2907,15 @@ export function makeWASocket(connectionOptions: any = {}) {
               if (p.lid && p.phoneNumber) rememberLidPair(p.lid, p.phoneNumber)
             }
           }
-          if (mapped) groupMetaCache.set(key, { data: mapped, ts: Date.now() })
+          if (mapped) {
+            groupMetaCache.set(key, { data: mapped, ts: Date.now() })
+            await syncCoreGroupMetadataCache(key, meta)
+          }
           return mapped
-        } catch (err) {
-          if (cached?.data && isQueryTimeoutError(err)) {
-            return cached.data
+        } catch (err: any) {
+          if (isQueryTimeoutError(err)) {
+            console.warn('[zapo-adapter] groupMetadata timeout:', key, err?.message || String(err))
+            if (cached?.data) return cached.data
           }
           throw err
         } finally {
@@ -2873,13 +2931,17 @@ export function makeWASocket(connectionOptions: any = {}) {
       const list = await client.group.queryAllGroups()
       const out: Record<string, any> = {}
       const now = Date.now()
+      const syncTasks: Promise<void>[] = []
       for (const meta of list || []) {
         const mapped = mapGroupMetadataToBaileys(meta)
         if (mapped?.id) {
+          const key = normalizeGroupKey(mapped.id)
           out[mapped.id] = mapped
-          groupMetaCache.set(mapped.id, { data: mapped, ts: now })
+          groupMetaCache.set(key, { data: mapped, ts: now })
+          syncTasks.push(syncCoreGroupMetadataCache(key, meta))
         }
       }
+      if (syncTasks.length) await Promise.all(syncTasks)
       return out
     },
 
