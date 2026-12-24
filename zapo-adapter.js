@@ -2879,11 +2879,14 @@ export function makeWASocket(connectionOptions = {}) {
     },
 
     async groupSettingUpdate(jid, setting) {
-      if (setting === 'announcement') return await client.group.setSetting(jid, 'announce', true)
-      if (setting === 'not_announcement') return await client.group.setSetting(jid, 'announce', false)
-      if (setting === 'locked') return await client.group.setSetting(jid, 'restrict', true)
-      if (setting === 'unlocked') return await client.group.setSetting(jid, 'restrict', false)
-      throw new Error(`Unsupported group setting: ${setting}`)
+      let res
+      if (setting === 'announcement') res = await client.group.setSetting(jid, 'announcement', true)
+      else if (setting === 'not_announcement') res = await client.group.setSetting(jid, 'announcement', false)
+      else if (setting === 'locked') res = await client.group.setSetting(jid, 'restrict', true)
+      else if (setting === 'unlocked') res = await client.group.setSetting(jid, 'restrict', false)
+      else throw new Error(`Unsupported group setting: ${setting}`)
+      groupMetaCache.delete(normalizeRecipientJid(String(jid || '')))
+      return res
     },
 
     async groupInviteCode(jid) {
