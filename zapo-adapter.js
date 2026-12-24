@@ -1049,8 +1049,260 @@ async function prepareVoiceNoteAudio(media, opts = {}) {
   return { media: outMedia, mimetype, seconds, waveform }
 }
 
+let _ffprobeMissing = false
+const IMAGE_EXT_RE = /\.(jpe?g|png|gif|webp|bmp|tiff?|avif|heic|heif)$/i
+const MAX_INLINE_THUMB_BYTES = 32 * 1024
+
+function runFfprobe(args, timeoutMs = 15000) {
+  if (_ffprobeMissing) return Promise.resolve(null)
+  return new Promise((resolve) => {
+    let settled = false
+    const finish = (val) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(val)
+    }
+
+    let child
+    try {
+      child = spawn('ffprobe', args, { stdio: ['ignore', 'pipe', 'pipe'] })
+    } catch (err) {
+      if (err && err.code === 'ENOENT') _ffprobeMissing = true
+      finish(null)
+      return
+    }
+
+    const chunks = []
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL') } catch {}
+      finish(null)
+    }, timeoutMs)
+
+    child.stdout.on('data', (chunk) => chunks.push(chunk))
+    child.on('error', (err) => {
+      if (err && err.code === 'ENOENT') _ffprobeMissing = true
+      finish(null)
+    })
+    child.on('close', (code) => {
+      if (code === 0 && chunks.length > 0) {
+        finish(Buffer.concat(chunks).toString('utf8'))
+      } else {
+        finish(null)
+      }
+    })
+  })
+}
+
+function parseJpegDimensions(buf) {
+  if (!buf || buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return null
+  let offset = 2
+  while (offset + 4 < buf.length) {
+    if (buf[offset] !== 0xff) {
+      offset++
+      continue
+    }
+    const marker = buf[offset + 1]
+    if (marker === 0xd8 || marker === 0xd9) {
+      offset += 2
+      continue
+    }
+    if (offset + 4 > buf.length) break
+    const segLen = buf.readUInt16BE(offset + 2)
+    if (segLen < 2 || offset + 2 + segLen > buf.length) break
+    if ((marker >= 0xc0 && marker <= 0xc3) || (marker >= 0xc5 && marker <= 0xc7) || (marker >= 0xc9 && marker <= 0xcb) || (marker >= 0xcd && marker <= 0xcf)) {
+      if (segLen >= 7) {
+        const height = buf.readUInt16BE(offset + 5)
+        const width = buf.readUInt16BE(offset + 7)
+        if (width > 0 && height > 0) return { width, height }
+      }
+      break
+    }
+    offset += 2 + segLen
+  }
+  return null
+}
+
+function looksLikeImageBytes(buf) {
+  if (!buf || buf.length < 12) return false
+  const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength)
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return true // JPEG
+  if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return true // PNG
+  if (b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x38) return true // GIF
+  if (b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 && b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) return true // WebP
+  if (b[0] === 0x42 && b[1] === 0x4d) return true // BMP
+  if ((b[0] === 0x49 && b[1] === 0x49 && b[2] === 0x2a && b[3] === 0x00) || (b[0] === 0x4d && b[1] === 0x4d && b[2] === 0x00 && b[3] === 0x2a)) return true // TIFF
+  if (b.subarray(4, 8).toString('ascii') === 'ftyp') {
+    const brand = b.subarray(8, 12).toString('ascii').toLowerCase()
+    return brand.startsWith('he') || brand.startsWith('mi') || brand.startsWith('av')
+  }
+  return false
+}
+
+async function looksLikeImageInput(input) {
+  if (typeof input === 'string') {
+    let fh
+    try {
+      fh = await fs.promises.open(input, 'r')
+      const head = Buffer.alloc(12)
+      const { bytesRead } = await fh.read(head, 0, 12, 0)
+      if (bytesRead >= 12) return looksLikeImageBytes(head)
+      return false
+    } catch {
+      return IMAGE_EXT_RE.test(input)
+    } finally {
+      if (fh) await fh.close().catch(() => {})
+    }
+  }
+  if (Buffer.isBuffer(input) || input instanceof Uint8Array || ArrayBuffer.isView(input)) {
+    return looksLikeImageBytes(input)
+  }
+  return false
+}
+
+async function probeMediaFile(inputPath) {
+  if (_ffprobeMissing) return {}
+  const raw = await runFfprobe([
+    '-v', 'error',
+    '-show_entries', 'stream=codec_type,width,height,duration,side_data_list:stream_tags=rotate:format=duration',
+    '-of', 'json',
+    inputPath
+  ])
+  if (!raw) return {}
+  try {
+    const parsed = JSON.parse(raw)
+    const streams = Array.isArray(parsed?.streams) ? parsed.streams : []
+    const videoStream = streams.find(s => s?.codec_type === 'video' && Number(s?.width) > 0 && Number(s?.height) > 0)
+      || streams.find(s => Number(s?.width) > 0 && Number(s?.height) > 0)
+    let width = videoStream ? Math.round(Number(videoStream.width)) : undefined
+    let height = videoStream ? Math.round(Number(videoStream.height)) : undefined
+    if (videoStream && width && height) {
+      let rotation = Number(videoStream?.tags?.rotate || 0)
+      if (!rotation && Array.isArray(videoStream?.side_data_list)) {
+        const rotEntry = videoStream.side_data_list.find(sd => sd && sd.rotation !== undefined)
+        if (rotEntry) rotation = Number(rotEntry.rotation)
+      }
+      if (Number.isFinite(rotation) && Math.abs(Math.round(rotation)) % 180 === 90) {
+        const tmp = width
+        width = height
+        height = tmp
+      }
+    }
+    const formatDur = Number(parsed?.format?.duration)
+    const streamDur = Number(videoStream?.duration ?? streams.find(s => Number(s?.duration) > 0)?.duration)
+    const durationRaw = Number.isFinite(formatDur) && formatDur > 0 ? formatDur : (Number.isFinite(streamDur) && streamDur > 0 ? streamDur : undefined)
+    const durationSeconds = durationRaw !== undefined ? Math.max(1, Math.round(durationRaw)) : undefined
+    return {
+      ...(width ? { width } : {}),
+      ...(height ? { height } : {}),
+      ...(durationSeconds !== undefined ? { durationSeconds } : {})
+    }
+  } catch {
+    return {}
+  }
+}
+
+async function encodeJpegThumb(inputPath, maxEdge, quality, seekSec) {
+  const edge = Math.max(32, Math.min(512, Math.round(Number(maxEdge) || 192)))
+  const args = ['-y', '-v', 'error']
+  if (seekSec !== undefined && seekSec > 0) {
+    args.push('-ss', String(seekSec))
+  }
+  args.push(
+    '-i', inputPath,
+    '-frames:v', '1',
+    '-vf', `scale='min(${edge},iw)':'min(${edge},ih)':force_original_aspect_ratio=decrease`,
+    '-q:v', String(quality),
+    '-f', 'image2pipe',
+    '-vcodec', 'mjpeg',
+    'pipe:1'
+  )
+  return await runFfmpeg(args, 20000)
+}
+
+async function generateImageThumbFromFile(inputPath, maxEdge = 192) {
+  if (_ffmpegMissing) return null
+  const probedPromise = probeMediaFile(inputPath)
+  let thumb = await encodeJpegThumb(inputPath, maxEdge, 8)
+  if (thumb && thumb.length > MAX_INLINE_THUMB_BYTES) {
+    const smaller = await encodeJpegThumb(inputPath, Math.min(maxEdge, 128), 14)
+    if (smaller && smaller.length > 0) thumb = smaller
+  }
+  const probed = await probedPromise
+  if (!thumb || thumb.length === 0) return null
+  const thumbDims = parseJpegDimensions(thumb)
+  const width = probed.width || thumbDims?.width || 0
+  const height = probed.height || thumbDims?.height || 0
+  return {
+    jpegThumbnail: new Uint8Array(thumb),
+    width,
+    height
+  }
+}
+
+async function generateVideoThumbFromFile(inputPath, maxEdge = 320) {
+  if (_ffmpegMissing) return null
+  const probedPromise = probeMediaFile(inputPath)
+  let thumb = await encodeJpegThumb(inputPath, maxEdge, 8, 0.1)
+  if (!thumb || thumb.length === 0) {
+    thumb = await encodeJpegThumb(inputPath, maxEdge, 8, 0)
+  }
+  if (thumb && thumb.length > MAX_INLINE_THUMB_BYTES) {
+    const smaller = await encodeJpegThumb(inputPath, Math.min(maxEdge, 160), 14, 0.1)
+      || await encodeJpegThumb(inputPath, Math.min(maxEdge, 160), 14, 0)
+    if (smaller && smaller.length > 0) thumb = smaller
+  }
+  const probed = await probedPromise
+  if (!thumb || thumb.length === 0) return null
+  const thumbDims = parseJpegDimensions(thumb)
+  const width = probed.width || thumbDims?.width || 0
+  const height = probed.height || thumbDims?.height || 0
+  return {
+    jpegThumbnail: new Uint8Array(thumb),
+    width,
+    height
+  }
+}
+
+async function generateStickerThumbFromFile(inputPath, maxEdge = 96) {
+  if (_ffmpegMissing) return null
+  const edge = Math.max(32, Math.min(256, Math.round(Number(maxEdge) || 96)))
+  const png = await runFfmpeg([
+    '-y', '-v', 'error',
+    '-i', inputPath,
+    '-frames:v', '1',
+    '-vf', `scale='min(${edge},iw)':'min(${edge},ih)':force_original_aspect_ratio=decrease`,
+    '-f', 'image2pipe',
+    '-vcodec', 'png',
+    'pipe:1'
+  ], 15000)
+  if (!png || png.length === 0) return null
+  const probed = await probeMediaFile(inputPath)
+  return {
+    pngThumbnail: new Uint8Array(png),
+    width: probed.width || 512,
+    height: probed.height || 512
+  }
+}
+
 function createDefaultMediaProcessor() {
   return {
+    async generateImageThumbnail(input, maxEdge = 192) {
+      if (_ffmpegMissing || !(await looksLikeImageInput(input))) return null
+      return await withTempAudioFile(input, async (tmpPath) => await generateImageThumbFromFile(tmpPath, maxEdge))
+    },
+    async generateVideoThumbnail(input, maxEdge = 320) {
+      if (_ffmpegMissing) return null
+      return await withTempAudioFile(input, async (tmpPath) => await generateVideoThumbFromFile(tmpPath, maxEdge))
+    },
+    async probeMedia(input) {
+      if (_ffprobeMissing) return {}
+      return (await withTempAudioFile(input, async (tmpPath) => await probeMediaFile(tmpPath))) || {}
+    },
+    async generateStickerThumbnail(input, maxEdge = 96) {
+      if (_ffmpegMissing) return null
+      return await withTempAudioFile(input, async (tmpPath) => await generateStickerThumbFromFile(tmpPath, maxEdge))
+    },
     async normalizeVoiceNote(input) {
       if (_ffmpegMissing) return null
       if (input instanceof Uint8Array && isMonoOggOpusBuffer(input)) return null
@@ -1127,6 +1379,32 @@ export async function prepareWAMessageMedia(message, options = {}) {
     audioWaveform = vn.waveform
   }
 
+  let autoThumb
+  let autoWidth = message.width !== undefined && Number.isFinite(Number(message.width)) ? Number(message.width) : undefined
+  let autoHeight = message.height !== undefined && Number.isFinite(Number(message.height)) ? Number(message.height) : undefined
+  const canAutoInspect = typeof resolved === 'string' || Buffer.isBuffer(resolved) || resolved instanceof Uint8Array
+
+  if (canAutoInspect && !message.jpegThumbnail && (mediaType === 'image' || mediaType === 'video' || mediaType === 'ptv' || mediaType === 'gif')) {
+    try {
+      const thumbRes = await withTempAudioFile(resolved, async (tmpPath) => {
+        const isVid = mediaType === 'video' || mediaType === 'ptv' || mediaType === 'gif'
+        const thumb = isVid
+          ? await generateVideoThumbFromFile(tmpPath, 320)
+          : ((await looksLikeImageInput(resolved)) ? await generateImageThumbFromFile(tmpPath, 192) : null)
+        const probed = isVid && audioSeconds === undefined ? await probeMediaFile(tmpPath) : null
+        return { thumb, probed }
+      })
+      if (thumbRes?.thumb?.jpegThumbnail) {
+        autoThumb = thumbRes.thumb.jpegThumbnail
+        if (!autoWidth && thumbRes.thumb.width) autoWidth = thumbRes.thumb.width
+        if (!autoHeight && thumbRes.thumb.height) autoHeight = thumbRes.thumb.height
+      }
+      if (thumbRes?.probed?.durationSeconds !== undefined && audioSeconds === undefined) {
+        audioSeconds = thumbRes.probed.durationSeconds
+      }
+    } catch {}
+  }
+
   const uploaded = await uploadFn(resolved, {
     mediaType: mediaType === 'gif' ? 'video' : mediaType,
     mimetype: finalMime
@@ -1148,8 +1426,11 @@ export async function prepareWAMessageMedia(message, options = {}) {
   if (message.ptt !== undefined) msgNode.ptt = Boolean(message.ptt)
   if (audioSeconds !== undefined) msgNode.seconds = audioSeconds
   if (audioWaveform) msgNode.waveform = audioWaveform
+  if (autoWidth !== undefined) msgNode.width = autoWidth
+  if (autoHeight !== undefined) msgNode.height = autoHeight
   if (message.gifPlayback !== undefined) msgNode.gifPlayback = Boolean(message.gifPlayback)
   if (message.jpegThumbnail) msgNode.jpegThumbnail = ensureUint8(message.jpegThumbnail)
+  else if (autoThumb) msgNode.jpegThumbnail = autoThumb
   if (message.isAnimated !== undefined) msgNode.isAnimated = Boolean(message.isAnimated)
   if (message.isLottie !== undefined) msgNode.isLottie = Boolean(message.isLottie)
   if (message.contextInfo) msgNode.contextInfo = message.contextInfo
@@ -1882,7 +2163,8 @@ export function makeWASocket(connectionOptions = {}) {
         processor: createDefaultMediaProcessor(),
         normalizeVoiceNote: true,
         generateWaveform: true,
-        generateProbe: false
+        generateThumbnail: true,
+        generateProbe: true
       }
     },
     createNoopLogger()
@@ -2364,6 +2646,8 @@ export function makeWASocket(connectionOptions = {}) {
             mimetype: content.mimetype || 'image/jpeg',
             ...(content.caption !== undefined ? { caption: String(content.caption) } : {}),
             ...(content.jpegThumbnail ? { jpegThumbnail: ensureUint8(content.jpegThumbnail) } : {}),
+            ...(content.width !== undefined && Number.isFinite(Number(content.width)) ? { width: Number(content.width) } : {}),
+            ...(content.height !== undefined && Number.isFinite(Number(content.height)) ? { height: Number(content.height) } : {}),
             ...(contextInfo ? { contextInfo } : {})
           }
           syntheticMessage = { imageMessage: { caption: content.caption || '', mimetype: zapoContent.mimetype } }
@@ -2376,6 +2660,9 @@ export function makeWASocket(connectionOptions = {}) {
             ...(content.caption !== undefined ? { caption: String(content.caption) } : {}),
             ...(content.gifPlayback ? { gifPlayback: true } : {}),
             ...(content.jpegThumbnail ? { jpegThumbnail: ensureUint8(content.jpegThumbnail) } : {}),
+            ...(content.seconds !== undefined && Number.isFinite(Number(content.seconds)) ? { seconds: Number(content.seconds) } : {}),
+            ...(content.width !== undefined && Number.isFinite(Number(content.width)) ? { width: Number(content.width) } : {}),
+            ...(content.height !== undefined && Number.isFinite(Number(content.height)) ? { height: Number(content.height) } : {}),
             ...(contextInfo ? { contextInfo } : {})
           }
           syntheticMessage = { videoMessage: { caption: content.caption || '', mimetype: zapoContent.mimetype } }
