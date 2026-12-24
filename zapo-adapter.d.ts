@@ -1,6 +1,15 @@
 import type { EventEmitter } from 'node:events'
 import type { Readable } from 'node:stream'
-import type { ZapoStore, ZapoFileBackend } from './zapo-store.js'
+import type { ZapoStore, ZapoFileBackend, ZapoSqliteBackend, ZapoStoreOptions } from './zapo-store.js'
+import {
+  createZapoStore,
+  createZapoFileBackend,
+  createZapoSqliteStore,
+  createZapoSqliteBackend,
+  createSqliteStore,
+  openSqliteConnection,
+  ensureSqliteMigrations
+} from './zapo-store.js'
 
 export {
   WaClient,
@@ -31,8 +40,16 @@ export {
   buildDeviceJid
 } from 'zapo-js-core'
 
-export { createZapoStore, createZapoFileBackend }
-export type { ZapoStore, ZapoFileBackend }
+export {
+  createZapoStore,
+  createZapoFileBackend,
+  createZapoSqliteStore,
+  createZapoSqliteBackend,
+  createSqliteStore,
+  openSqliteConnection,
+  ensureSqliteMigrations
+}
+export type { ZapoStore, ZapoFileBackend, ZapoSqliteBackend, ZapoStoreOptions }
 
 export const S_WHATSAPP_NET: 's.whatsapp.net'
 export const DEFAULT_ORIGIN: 'https://web.whatsapp.com'
@@ -120,7 +137,8 @@ export interface MultiFileAuthState {
   zapoStore: ZapoStore
 }
 
-export function useMultiFileAuthState(sessionDir?: string): Promise<MultiFileAuthState>
+export function useMultiFileAuthState(sessionDir?: string, options?: ZapoStoreOptions): Promise<MultiFileAuthState>
+export function useSqliteAuthState(dbPath?: string | ZapoStoreOptions, options?: ZapoStoreOptions): Promise<MultiFileAuthState>
 
 export interface InMemoryStore {
   chats: Map<string, any>
