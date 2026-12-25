@@ -2186,14 +2186,59 @@ function extractNewsletterInviteCode(input) {
   return match ? match[1] : raw
 }
 
+function mapBusinessProfileToBaileys(profile) {
+  if (!profile || typeof profile !== 'object') return null
+  const websites = Array.isArray(profile.websites)
+    ? profile.websites.map((w) => (typeof w === 'string' ? w : w?.url)).filter(Boolean)
+    : (Array.isArray(profile.website) ? profile.website.filter(Boolean) : [])
+  const categories = Array.isArray(profile.categories) ? profile.categories : []
+  const hours = profile.businessHours || profile.business_hours
+  const configSrc = Array.isArray(hours?.config)
+    ? hours.config
+    : (Array.isArray(hours?.business_config) ? hours.business_config : [])
+  const businessConfig = configSrc.map((c) => ({
+    day_of_week: c?.dayOfWeek ?? c?.day_of_week,
+    mode: c?.mode,
+    ...(c?.openTime !== undefined ? { open_time: String(c.openTime) } : (c?.open_time !== undefined ? { open_time: String(c.open_time) } : {})),
+    ...(c?.closeTime !== undefined ? { close_time: String(c.closeTime) } : (c?.close_time !== undefined ? { close_time: String(c.close_time) } : {}))
+  }))
+  return {
+    wid: profile.jid || profile.wid || '',
+    address: profile.address,
+    description: profile.description ?? '',
+    website: websites,
+    email: profile.email,
+    category: categories[0]?.name ?? profile.category,
+    business_hours: {
+      timezone: hours?.timezone,
+      business_config: businessConfig
+    },
+    ...(profile.tag !== undefined ? { tag: profile.tag } : {}),
+    ...(categories.length ? { categories } : {}),
+    ...(profile.latitude !== undefined ? { latitude: profile.latitude } : {}),
+    ...(profile.longitude !== undefined ? { longitude: profile.longitude } : {}),
+    ...(profile.profileOptions !== undefined ? { profile_options: profile.profileOptions } : {})
+  }
+}
+
+function buildNewsletterPicObject(pic) {
+  if (!pic) return undefined
+  const directPath = pic.directPath
+  const url = directPath
+    ? (directPath.startsWith('http') ? directPath : `https://mmg.whatsapp.net${directPath}`)
+    : undefined
+  return {
+    id: pic.id,
+    direct_path: directPath,
+    directPath,
+    ...(url ? { url } : {})
+  }
+}
+
 function mapNewsletterMetadataToBaileys(meta) {
   if (!meta) return null
-  const picture = meta.picture
-    ? { id: meta.picture.id, direct_path: meta.picture.directPath, directPath: meta.picture.directPath }
-    : undefined
-  const preview = meta.preview
-    ? { id: meta.preview.id, direct_path: meta.preview.directPath, directPath: meta.preview.directPath }
-    : undefined
+  const picture = buildNewsletterPicObject(meta.picture)
+  const preview = buildNewsletterPicObject(meta.preview)
   return {
     id: meta.jid,
     state: { type: meta.state || 'ACTIVE' },
@@ -3192,12 +3237,12 @@ export function makeWASocket(connectionOptions = {}) {
       }
       const primaryCapture = argoCaptures.find(c => c.queryId === ZAPO_FETCH_NEWSLETTER_DOC_ID) || argoCaptures[0]
       if (primaryCapture) {
-        console.warn('[zapo-adapter] FetchNewsletter argo capture (register via registerMexArgoWireType):', {
+        console.warn('[zapo-adapter] FetchNewsletter argo capture (register via registerMexArgoWireType): ' + JSON.stringify({
           queryId: primaryCapture.queryId,
           flags: primaryCapture.flags,
           bytes: primaryCapture.length,
           base64: primaryCapture.base64
-        })
+        }))
         primaryErr.rawArgoQueryId = primaryCapture.queryId
         primaryErr.rawArgoFlags = primaryCapture.flags
         primaryErr.rawArgoBytes = primaryCapture.bytes
@@ -4337,6 +4382,31 @@ export function makeWASocket(connectionOptions = {}) {
       const picType = type === 'image' ? 'image' : 'preview'
       const res = await client.profile.getProfilePicture(jid, picType)
       return res?.url || null
+    },
+
+    business: client.business,
+
+    async getBusinessProfile(jid) {
+      const isBatch = Array.isArray(jid)
+      const rawList = isBatch ? jid : [jid]
+      const targets = []
+      for (const item of rawList) {
+        const raw = String(item || '').trim()
+        if (!raw) continue
+        const normalized = jidNormalizedUser(normalizeRecipientJid(raw))
+        if (!normalized || isGroupJid(normalized) || isNewsletterJid(normalized) || isStatusBroadcastJid(normalized)) {
+          continue
+        }
+        targets.push(normalized)
+      }
+      if (!targets.length) return isBatch ? [] : null
+      const profiles = await client.business.getBusinessProfile(targets)
+      const mapped = (profiles || []).map(mapBusinessProfileToBaileys).filter(Boolean)
+      return isBatch ? mapped : (mapped[0] || null)
+    },
+
+    async getBussinessProfile(jid) {
+      return await sock.getBusinessProfile(jid)
     },
 
     async updateProfilePicture(jid, content) {
