@@ -205,6 +205,9 @@ export interface WASocket {
   newsletterUploadMedia(input: { type: string; media: any; mimetype?: string }): Promise<any>
   newsletterVotePoll(jid: string, serverId: number | string, votes: any, contentType?: any): Promise<any>
   newsletterSendViewReceipt(jid: string, serverIds: number | string | Array<number | string>): Promise<any>
+  business?: any
+  getBusinessProfile(jid: string | string[]): Promise<any>
+  getBussinessProfile(jid: string | string[]): Promise<any>
   downloadMediaMessage(message: any, type?: 'buffer' | 'stream', options?: any): Promise<any>
   [key: string]: any
 }
