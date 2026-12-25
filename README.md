@@ -1,7 +1,7 @@
 # zapo-adapter
 
 A drop-in **Baileys-compatible** `WASocket` adapter and lossless persistent JSON store built on top of [`zapo-js`](https://www.npmjs.com/package/zapo-js).
-NPM package: [`https://www.npmjs.com/package/zapo-baileys`](https://www.npmjs.com/package/zapo-baileys)
+NPM package: [`npm:zapo-baileys`](https://www.npmjs.com/package/zapo-baileys)
 GitHub repository: [`github:iyayn-ajah/zapo-baileys-adapter`](https://github.com/iyayn-ajah/zapo-baileys-adapter)
 
 ## Table of Contents
