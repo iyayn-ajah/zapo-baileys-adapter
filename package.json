@@ -10,89 +10,74 @@
     ".": {
       "types": "./zapo-adapter.d.ts",
       "import": "./zapo-adapter.js",
-      "require": "./zapo-adapter.js",
       "default": "./zapo-adapter.js"
     },
     "./store": {
       "types": "./zapo-store.d.ts",
       "import": "./zapo-store.js",
-      "require": "./zapo-store.js",
       "default": "./zapo-store.js"
     },
     "./zapo-store": {
       "types": "./zapo-store.d.ts",
       "import": "./zapo-store.js",
-      "require": "./zapo-store.js",
       "default": "./zapo-store.js"
     },
     "./WAProto": {
       "import": "./subpaths/proto.js",
-      "require": "./subpaths/proto.js",
       "default": "./subpaths/proto.js"
     },
     "./client": {
       "import": "./subpaths/client.js",
-      "require": "./subpaths/client.js",
       "default": "./subpaths/client.js"
     },
     "./appstate": {
       "import": "./subpaths/appstate.js",
-      "require": "./subpaths/appstate.js",
       "default": "./subpaths/appstate.js"
     },
     "./auth": {
       "import": "./subpaths/auth.js",
-      "require": "./subpaths/auth.js",
       "default": "./subpaths/auth.js"
     },
     "./crypto": {
       "import": "./subpaths/crypto.js",
-      "require": "./subpaths/crypto.js",
       "default": "./subpaths/crypto.js"
     },
     "./media": {
       "import": "./subpaths/media.js",
-      "require": "./subpaths/media.js",
       "default": "./subpaths/media.js"
     },
     "./message": {
       "import": "./subpaths/message.js",
-      "require": "./subpaths/message.js",
       "default": "./subpaths/message.js"
     },
     "./signal": {
       "import": "./subpaths/signal.js",
-      "require": "./subpaths/signal.js",
       "default": "./subpaths/signal.js"
     },
     "./transport": {
       "import": "./subpaths/transport.js",
-      "require": "./subpaths/transport.js",
       "default": "./subpaths/transport.js"
     },
     "./protocol": {
       "import": "./subpaths/protocol.js",
-      "require": "./subpaths/protocol.js",
       "default": "./subpaths/protocol.js"
     },
     "./retry": {
       "import": "./subpaths/retry.js",
-      "require": "./subpaths/retry.js",
       "default": "./subpaths/retry.js"
     },
     "./util": {
       "import": "./subpaths/util.js",
-      "require": "./subpaths/util.js",
       "default": "./subpaths/util.js"
     },
     "./proto": {
       "import": "./subpaths/proto.js",
-      "require": "./subpaths/proto.js",
       "default": "./subpaths/proto.js"
     },
     "./package.json": "./package.json"
   },
   "files": [
+    "package.json",
     "zapo-adapter.js",
     "zapo-adapter.ts",
     "zapo-adapter.d.ts",
@@ -120,7 +105,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/iyayn-ajah/zapo-baileys-adapter.git"
+    "url": "git+https://github.com/iyayn-ajah/zapo-baileys-adapter.git"
   },
   "homepage": "https://github.com/iyayn-ajah/zapo-baileys-adapter#readme",
   "bugs": {
