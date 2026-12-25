@@ -37,7 +37,9 @@ export {
   isLidJid,
   isBotJid,
   isHostedDeviceJid,
-  buildDeviceJid
+  buildDeviceJid,
+  registerMexArgoWireType,
+  listMexArgoWireTypeNames
 } from 'zapo-js-core'
 
 export {
