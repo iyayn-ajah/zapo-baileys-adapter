@@ -1705,6 +1705,99 @@ function mapGroupMetadataToBaileys(meta) {
   }
 }
 
+function normalizeNewsletterJid(jid: any): string {
+  const raw = String(jid || '').trim()
+  if (!raw) return ''
+  if (raw.includes('@')) return raw
+  return `${raw}@newsletter`
+}
+
+function extractNewsletterInviteCode(input: any): string {
+  const raw = String(input || '').trim()
+  if (!raw) return ''
+  const match = raw.match(/(?:https?:\/\/)?(?:www\.)?whatsapp\.com\/channel\/([A-Za-z0-9_-]+)/i)
+  return match ? match[1] : raw
+}
+
+function mapNewsletterMetadataToBaileys(meta: any): any {
+  if (!meta) return null
+  const picture = meta.picture
+    ? { id: meta.picture.id, direct_path: meta.picture.directPath, directPath: meta.picture.directPath }
+    : undefined
+  const preview = meta.preview
+    ? { id: meta.preview.id, direct_path: meta.preview.directPath, directPath: meta.preview.directPath }
+    : undefined
+  return {
+    id: meta.jid,
+    state: { type: meta.state || 'ACTIVE' },
+    thread_metadata: {
+      ...(meta.creationTime !== undefined ? { creation_time: String(meta.creationTime) } : {}),
+      ...(meta.name !== undefined ? {
+        name: {
+          text: meta.name,
+          ...(meta.nameUpdateTime !== undefined ? { update_time: String(meta.nameUpdateTime) } : {})
+        }
+      } : {}),
+      ...(meta.description !== undefined ? {
+        description: {
+          text: meta.description,
+          ...(meta.descriptionUpdateTime !== undefined ? { update_time: String(meta.descriptionUpdateTime) } : {})
+        }
+      } : {}),
+      ...(meta.invite !== undefined ? { invite: meta.invite } : {}),
+      ...(meta.handle !== undefined ? { handle: meta.handle } : {}),
+      ...(meta.subscribersCount !== undefined ? { subscribers_count: String(meta.subscribersCount) } : {}),
+      ...(meta.verification !== undefined ? { verification: meta.verification } : {}),
+      ...(picture ? { picture } : {}),
+      ...(preview ? { preview } : {})
+    },
+    viewer_metadata: {
+      ...(meta.viewerRole !== undefined ? { role: meta.viewerRole } : {}),
+      ...(meta.mutedFollower !== undefined ? { mute: meta.mutedFollower ? 'ON' : 'OFF' } : {}),
+      ...(meta.mutedAdmin !== undefined ? { mutedAdmin: meta.mutedAdmin } : {}),
+      ...(meta.mutedFollower !== undefined ? { mutedFollower: meta.mutedFollower } : {})
+    },
+    jid: meta.jid,
+    name: meta.name,
+    description: meta.description,
+    invite: meta.invite,
+    handle: meta.handle,
+    subscribers: meta.subscribersCount,
+    verification: meta.verification,
+    role: meta.viewerRole,
+    ...(picture ? { picture } : {}),
+    ...(preview ? { preview } : {})
+  }
+}
+
+function resolveNewsletterServerId(targetKey: any): number | null {
+  const candidates = [targetKey?.serverId, targetKey?.server_id]
+  for (const c of candidates) {
+    if (c !== undefined && c !== null && c !== '') {
+      const n = Number(c)
+      if (Number.isFinite(n) && n > 0) return Math.floor(n)
+    }
+  }
+  const rawId = targetKey?.id !== undefined ? String(targetKey.id).trim() : ''
+  if (/^\d+$/.test(rawId)) return Number(rawId)
+  return null
+}
+
+function stripNewsletterContextInfo(ctx: any): any {
+  if (!ctx || typeof ctx !== 'object') return undefined
+  const clean = { ...ctx }
+  delete clean.quotedMessageId
+  delete clean.quotedMessage
+  delete clean.quotedParticipant
+  delete clean.quotedRemoteJid
+  delete clean.mentionedJids
+  delete clean.mentionedJid
+  delete clean.isSpoiler
+  delete clean.groupSubject
+  delete clean.parentGroupJid
+  return Object.keys(clean).length > 0 ? clean : undefined
+}
+
 function mapDisconnectCode(reason, code, isLogout) {
   if (isLogout) return DisconnectReason.loggedOut
   if (reason === WA_DISCONNECT_REASONS.STREAM_ERROR_REPLACED) return DisconnectReason.connectionReplaced
@@ -2501,26 +2594,54 @@ export function makeWASocket(connectionOptions: any = {}) {
 
     async sendMessage(jid, content, options: any = {}) {
       const to = normalizeRecipientJid(String(jid || ''))
-      const quote = buildQuoteOption(options.quoted)
-      const contextInfo = buildContextInfoFromOptions(content, options)
+      const isNewsletter = isNewsletterJid(to)
+      const quote = isNewsletter ? undefined : buildQuoteOption(options.quoted)
+      const rawContextInfo = buildContextInfoFromOptions(content, options)
+      const contextInfo = isNewsletter ? stripNewsletterContextInfo(rawContextInfo) : rawContextInfo
       const sendOpts: Record<string, any> = {
         ...(options.messageId ? { id: options.messageId } : {}),
         ...(quote ? { quote } : {}),
         ...(contextInfo ? { contextInfo } : {}),
-        ...(Array.isArray(content?.mentions) && content.mentions.length ? { mentions: content.mentions } : {}),
+        ...(!isNewsletter && Array.isArray(content?.mentions) && content.mentions.length ? { mentions: content.mentions } : {}),
         ...(content?.viewOnce ? { viewOnce: true } : {}),
-        ...(options.ephemeralExpiration !== undefined ? { expirationSeconds: Number(options.ephemeralExpiration) } : {})
+        ...(!isNewsletter && options.ephemeralExpiration !== undefined ? { expirationSeconds: Number(options.ephemeralExpiration) } : {})
       }
 
-      let zapoContent = null
-      let syntheticMessage = null
+      let zapoContent: any = null
+      let syntheticMessage: any = null
 
       if (content && typeof content === 'object') {
         if (content.react) {
           const targetKey = content.react.key || options.quoted?.key
+          const emoji = String(content.react.text || '')
+          if (isNewsletter) {
+            const parentMessageServerId = resolveNewsletterServerId(targetKey)
+            if (!parentMessageServerId) {
+              throw new Error('Newsletter reaction requires numeric serverId (use m.key.serverId or newsletterReactMessage)')
+            }
+            const res = await client.newsletter.react({
+              newsletterJid: to,
+              parentMessageServerId,
+              reactionCode: emoji,
+              revoke: emoji.length === 0,
+              stanzaId: options.messageId
+            })
+            return {
+              key: {
+                remoteJid: to,
+                fromMe: true,
+                id: res?.stanzaId || options.messageId || generateMessageID(),
+                isNewsletter: true,
+                serverId: parentMessageServerId,
+                server_id: String(parentMessageServerId)
+              },
+              message: { reactionMessage: { text: emoji, key: targetKey } },
+              messageTimestamp: Math.floor(Date.now() / 1000)
+            }
+          }
           zapoContent = {
             type: 'reaction',
-            emoji: String(content.react.text || ''),
+            emoji,
             target: {
               remoteJid: targetKey?.remoteJid || to,
               id: targetKey?.id || '',
@@ -2528,9 +2649,25 @@ export function makeWASocket(connectionOptions: any = {}) {
               ...(targetKey?.participant ? { participant: targetKey.participant } : {})
             }
           }
-          syntheticMessage = { reactionMessage: { text: content.react.text || '', key: targetKey } }
+          syntheticMessage = { reactionMessage: { text: emoji, key: targetKey } }
         } else if (content.delete) {
           const delKey = content.delete
+          if (isNewsletter) {
+            const res = await client.newsletter.revoke({
+              newsletterJid: to,
+              originalMessageId: String(delKey.id || '')
+            })
+            return {
+              key: {
+                remoteJid: to,
+                fromMe: true,
+                id: res?.stanzaId || delKey.id || generateMessageID(),
+                isNewsletter: true
+              },
+              message: { protocolMessage: { key: delKey, type: 0 } },
+              messageTimestamp: Math.floor(Date.now() / 1000)
+            }
+          }
           zapoContent = {
             type: 'revoke',
             target: {
@@ -2542,6 +2679,51 @@ export function makeWASocket(connectionOptions: any = {}) {
           }
           syntheticMessage = { protocolMessage: { key: delKey, type: 0 } }
         } else if (content.edit) {
+          if (isNewsletter) {
+            const parentId = String(content.edit.id || '')
+            let editPayload: any
+            if (content.image !== undefined) {
+              editPayload = {
+                type: 'image',
+                media: await resolveMediaInput(content.image),
+                mimetype: content.mimetype || 'image/jpeg',
+                ...(content.caption !== undefined ? { caption: String(content.caption) } : {})
+              }
+              syntheticMessage = { imageMessage: { caption: content.caption || '', mimetype: editPayload.mimetype } }
+            } else if (content.video !== undefined) {
+              editPayload = {
+                type: 'video',
+                media: await resolveMediaInput(content.video),
+                mimetype: content.mimetype || 'video/mp4',
+                ...(content.caption !== undefined ? { caption: String(content.caption) } : {})
+              }
+              syntheticMessage = { videoMessage: { caption: content.caption || '', mimetype: editPayload.mimetype } }
+            } else if (content.document !== undefined) {
+              editPayload = {
+                type: 'document',
+                media: await resolveMediaInput(content.document),
+                mimetype: content.mimetype || 'application/octet-stream',
+                fileName: content.fileName || 'file',
+                ...(content.caption !== undefined ? { caption: String(content.caption) } : {})
+              }
+              syntheticMessage = { documentMessage: { fileName: editPayload.fileName, mimetype: editPayload.mimetype, caption: content.caption || '' } }
+            } else {
+              editPayload = { type: 'text', text: String(content.text ?? content.caption ?? '') }
+              syntheticMessage = { conversation: editPayload.text }
+            }
+            const res: any = await client.newsletter.editMessage(to, parentId, editPayload)
+            return {
+              key: {
+                remoteJid: to,
+                fromMe: true,
+                id: res?.id || parentId,
+                isNewsletter: true,
+                ...(res?.serverId !== undefined ? { serverId: res.serverId, server_id: String(res.serverId) } : {})
+              },
+              message: syntheticMessage,
+              messageTimestamp: Math.floor(Date.now() / 1000)
+            }
+          }
           sendOpts.editKey = {
             id: content.edit.id,
             ...(content.edit.participant ? { participant: content.edit.participant } : {})
@@ -2556,19 +2738,27 @@ export function makeWASocket(connectionOptions: any = {}) {
           zapoContent = fwd
           syntheticMessage = fwd
         } else if (content.poll) {
-          zapoContent = {
-            type: 'poll',
-            name: String(content.poll.name || ''),
-            options: Array.isArray(content.poll.values) ? content.poll.values.map(String) : [],
-            selectableCount: Number(content.poll.selectableCount || 1)
-          }
-          syntheticMessage = {
+          const pollName = String(content.poll.name || '')
+          const pollOptions = Array.isArray(content.poll.values) ? content.poll.values.map(String) : []
+          const selectableCount = Number(content.poll.selectableCount || 1)
+          const pollProto = {
             pollCreationMessage: {
-              name: zapoContent.name,
-              options: zapoContent.options.map(optionName => ({ optionName })),
-              selectableOptionsCount: zapoContent.selectableCount
+              name: pollName,
+              options: pollOptions.map(optionName => ({ optionName })),
+              selectableOptionsCount: selectableCount
             }
           }
+          if (isNewsletter) {
+            zapoContent = pollProto
+          } else {
+            zapoContent = {
+              type: 'poll',
+              name: pollName,
+              options: pollOptions,
+              selectableCount
+            }
+          }
+          syntheticMessage = pollProto
         } else if (Array.isArray(content.album)) {
           const items = content.album.filter((it: any) => it && typeof it === 'object' && (it.image !== undefined || it.video !== undefined))
           if (items.length === 0) {
@@ -2869,13 +3059,15 @@ export function makeWASocket(connectionOptions: any = {}) {
         syntheticMessage = { conversation: content }
       }
 
-      const res = await client.message.send(to, zapoContent, sendOpts)
+      const res: any = await client.message.send(to, zapoContent, sendOpts)
       const msgId = res?.id || options.messageId || generateMessageID()
       return {
         key: {
           remoteJid: to,
           fromMe: true,
-          id: msgId
+          id: msgId,
+          ...(isNewsletter ? { isNewsletter: true } : {}),
+          ...(res?.serverId !== undefined ? { serverId: res.serverId, server_id: String(res.serverId) } : {})
         },
         message: syntheticMessage || {},
         messageTimestamp: Math.floor(Date.now() / 1000)
@@ -3023,7 +3215,237 @@ export function makeWASocket(connectionOptions: any = {}) {
       throw new Error('groupAcceptInviteV4 is not supported on zapo-js; use groupAcceptInvite(code)')
     },
 
+    newsletter: client.newsletter,
+
+    async newsletterMetadata(type: any, key?: any, role?: any) {
+      if (key === undefined && type !== undefined) {
+        const raw = String(type).trim()
+        if (raw.endsWith('@newsletter')) {
+          const meta = await client.newsletter.fetch(raw)
+          return mapNewsletterMetadataToBaileys(meta)
+        }
+        const meta = await client.newsletter.fetchByInvite(extractNewsletterInviteCode(raw))
+        return mapNewsletterMetadataToBaileys(meta)
+      }
+      const mode = String(type || 'jid').toLowerCase()
+      const opts = role ? { viewRole: role } : undefined
+      const meta = mode === 'invite'
+        ? await client.newsletter.fetchByInvite(extractNewsletterInviteCode(key), opts)
+        : await client.newsletter.fetch(normalizeNewsletterJid(key), opts)
+      return mapNewsletterMetadataToBaileys(meta)
+    },
+
+    async newsletterCreate(name: string, description?: string, picture?: any) {
+      let picBytes: Uint8Array | undefined
+      if (picture !== undefined && picture !== null) {
+        const resolved = await resolveMediaInput(picture)
+        picBytes = resolved ? ensureUint8(Buffer.isBuffer(resolved) ? resolved : await toBuffer(resolved)) : undefined
+      }
+      const meta = await client.newsletter.create({
+        name: String(name || ''),
+        ...(description !== undefined ? { description: String(description) } : {}),
+        ...(picBytes ? { picture: picBytes } : {})
+      })
+      return mapNewsletterMetadataToBaileys(meta)
+    },
+
+    async newsletterUpdateName(jid: string, name: string) {
+      const meta = await client.newsletter.update(normalizeNewsletterJid(jid), { name: String(name || '') })
+      return mapNewsletterMetadataToBaileys(meta)
+    },
+
+    async newsletterUpdateDescription(jid: string, description: string) {
+      const meta = await client.newsletter.update(normalizeNewsletterJid(jid), { description: String(description || '') })
+      return mapNewsletterMetadataToBaileys(meta)
+    },
+
+    async newsletterUpdatePicture(jid: string, content: any) {
+      const resolved = await resolveMediaInput(content)
+      const picBytes = ensureUint8(Buffer.isBuffer(resolved) ? resolved : await toBuffer(resolved))
+      const meta = await client.newsletter.update(normalizeNewsletterJid(jid), { picture: picBytes })
+      return mapNewsletterMetadataToBaileys(meta)
+    },
+
+    async newsletterRemovePicture(jid: string) {
+      const meta = await client.newsletter.update(normalizeNewsletterJid(jid), { picture: null })
+      return mapNewsletterMetadataToBaileys(meta)
+    },
+
+    async newsletterReactionMode(jid: string, mode: string) {
+      const meta = await client.newsletter.update(normalizeNewsletterJid(jid), {
+        reactionCodesSetting: String(mode || 'ALL').toUpperCase() as any
+      })
+      return mapNewsletterMetadataToBaileys(meta)
+    },
+
+    async newsletterReactMessage(jid: string, serverId: number | string, reaction?: string | null) {
+      const emoji = reaction === undefined || reaction === null ? '' : String(reaction)
+      return await client.newsletter.react({
+        newsletterJid: normalizeNewsletterJid(jid),
+        parentMessageServerId: Number(serverId),
+        reactionCode: emoji,
+        revoke: emoji.length === 0
+      })
+    },
+
+    async newsletterFollow(jid: string) {
+      return await client.newsletter.follow(normalizeNewsletterJid(jid))
+    },
+
+    async newsletterUnfollow(jid: string) {
+      return await client.newsletter.unfollow(normalizeNewsletterJid(jid))
+    },
+
+    async newsletterMute(jid: string, type: 'admin' | 'follower' = 'follower') {
+      return await client.newsletter.mute({
+        newsletterJid: normalizeNewsletterJid(jid),
+        type: type === 'admin' ? 'admin' : 'follower',
+        mute: true
+      })
+    },
+
+    async newsletterUnmute(jid: string, type: 'admin' | 'follower' = 'follower') {
+      return await client.newsletter.mute({
+        newsletterJid: normalizeNewsletterJid(jid),
+        type: type === 'admin' ? 'admin' : 'follower',
+        mute: false
+      })
+    },
+
+    async newsletterAction(jid: string, action: string) {
+      const target = normalizeNewsletterJid(jid)
+      if (action === 'follow') return await client.newsletter.follow(target)
+      if (action === 'unfollow') return await client.newsletter.unfollow(target)
+      if (action === 'mute') return await client.newsletter.mute({ newsletterJid: target, type: 'follower', mute: true })
+      if (action === 'unmute') return await client.newsletter.mute({ newsletterJid: target, type: 'follower', mute: false })
+      throw new Error(`Unsupported newsletter action: ${action}`)
+    },
+
+    async newsletterDelete(jid: string) {
+      return await client.newsletter.delete(normalizeNewsletterJid(jid))
+    },
+
+    async newsletterSubscribers(jid: string) {
+      const meta = await client.newsletter.fetch(normalizeNewsletterJid(jid))
+      return { subscribers: meta?.subscribersCount ?? 0 }
+    },
+
+    async newsletterAdminCount(jid: string) {
+      return await client.newsletter.fetchAdminInfo(normalizeNewsletterJid(jid))
+    },
+
+    async newsletterChangeOwner(jid: string, userJid: string) {
+      return await client.newsletter.changeOwner({
+        newsletterJid: normalizeNewsletterJid(jid),
+        userJid: normalizeRecipientJid(String(userJid || ''))
+      })
+    },
+
+    async newsletterDemote(jid: string, userJid: string) {
+      return await client.newsletter.demoteAdmin({
+        newsletterJid: normalizeNewsletterJid(jid),
+        userJid: normalizeRecipientJid(String(userJid || ''))
+      })
+    },
+
+    async newsletterSubscribed() {
+      const list = await client.newsletter.listSubscribed()
+      return (list || []).map(mapNewsletterMetadataToBaileys).filter(Boolean)
+    },
+
+    async newsletterFetchAllParticipating() {
+      const list = await client.newsletter.listSubscribed()
+      const out: Record<string, any> = {}
+      for (const meta of list || []) {
+        const mapped = mapNewsletterMetadataToBaileys(meta)
+        if (mapped?.id) out[mapped.id] = mapped
+      }
+      return out
+    },
+
+    async newsletterSubscribeUpdates(jid: string) {
+      return await client.newsletter.subscribeLiveUpdates(normalizeNewsletterJid(jid))
+    },
+
+    async subscribeNewsletterUpdates(jid: string) {
+      return await client.newsletter.subscribeLiveUpdates(normalizeNewsletterJid(jid))
+    },
+
+    async newsletterFetchMessages(typeOrJid: any, keyOrCount?: any, countOrSince?: any, after?: any) {
+      const first = String(typeOrJid || '')
+      if (first.toLowerCase() === 'jid' || first.toLowerCase() === 'invite') {
+        const newsletterJid = first.toLowerCase() === 'invite'
+          ? (await client.newsletter.fetchByInvite(extractNewsletterInviteCode(keyOrCount)))?.jid
+          : normalizeNewsletterJid(keyOrCount)
+        if (!newsletterJid) throw new Error('Could not resolve newsletter JID')
+        return await client.newsletter.fetchMessages({
+          newsletterJid,
+          count: Number(countOrSince || 50),
+          ...(after !== undefined ? { after: Number(after) } : {})
+        })
+      }
+      const opts = (countOrSince && typeof countOrSince === 'object') ? countOrSince : {}
+      return await client.newsletter.fetchMessages({
+        newsletterJid: normalizeNewsletterJid(first),
+        count: Number(keyOrCount || 50),
+        ...opts
+      })
+    },
+
+    async newsletterFetchUpdates(jid: string, count = 50, options: any = {}) {
+      return await client.newsletter.fetchMessageUpdates({
+        newsletterJid: normalizeNewsletterJid(jid),
+        count: Number(count),
+        ...options
+      })
+    },
+
+    async newsletterSearch(searchText: string, options: any = {}) {
+      return await client.newsletter.searchDirectory({
+        searchText: String(searchText || ''),
+        ...options
+      })
+    },
+
+    async newsletterUploadMedia(input: any = {}) {
+      const resolved = await resolveMediaInput(input.media)
+      return await client.newsletter.uploadMedia({
+        type: input.type || 'image',
+        media: resolved,
+        mimetype: input.mimetype
+      })
+    },
+
+    async newsletterVotePoll(jid: string, serverId: number | string, votes: any, contentType?: any) {
+      return await client.newsletter.votePoll({
+        newsletterJid: normalizeNewsletterJid(jid),
+        parentMessageServerId: Number(serverId),
+        votes: Array.isArray(votes) ? votes : [votes],
+        ...(contentType !== undefined ? { contentType } : {})
+      })
+    },
+
+    async newsletterSendViewReceipt(jid: string, serverIds: any) {
+      const list = (Array.isArray(serverIds) ? serverIds : [serverIds]).map(Number).filter(n => Number.isFinite(n) && n > 0)
+      if (!list.length) return
+      return await client.newsletter.sendViewReceipt({
+        newsletterJid: normalizeNewsletterJid(jid),
+        itemServerIds: list
+      })
+    },
+
     async profilePictureUrl(jid, type = 'image') {
+      if (isNewsletterJid(String(jid || ''))) {
+        try {
+          const meta = await client.newsletter.fetch(normalizeNewsletterJid(jid))
+          const pic = type === 'image' ? (meta?.picture || meta?.preview) : (meta?.preview || meta?.picture)
+          if (pic?.directPath) {
+            return pic.directPath.startsWith('http')
+              ? pic.directPath
+              : `https://mmg.whatsapp.net${pic.directPath}`
+          }
+        } catch {}
+      }
       const picType = type === 'image' ? 'image' : 'preview'
       const res = await client.profile.getProfilePicture(jid, picType)
       return res?.url || null
@@ -3106,22 +3528,33 @@ export function makeWASocket(connectionOptions: any = {}) {
       if (type === 'available' || type === 'unavailable') {
         return await client.presence.send(type)
       }
-      if (!toJid) return
+      if (!toJid || isNewsletterJid(String(toJid))) return
       if (type === 'composing') return await client.presence.sendChatstate(toJid, { state: 'composing' })
       if (type === 'recording') return await client.presence.sendChatstate(toJid, { state: 'composing', media: 'audio' })
       if (type === 'paused') return await client.presence.sendChatstate(toJid, { state: 'paused' })
     },
 
     async presenceSubscribe(jid) {
+      if (isNewsletterJid(String(jid || ''))) return
       return await client.presence.subscribe(jid)
     },
 
     async readMessages(keys = []) {
-      const byChat = new Map()
+      const byChat = new Map<string, any[]>()
+      const newsletterViews = new Map<string, number[]>()
       for (const k of Array.isArray(keys) ? keys : [keys]) {
-        if (!k?.remoteJid || !k?.id) continue
+        if (!k?.remoteJid) continue
+        if (isNewsletterJid(String(k.remoteJid))) {
+          const sid = resolveNewsletterServerId(k)
+          if (sid) {
+            if (!newsletterViews.has(k.remoteJid)) newsletterViews.set(k.remoteJid, [])
+            newsletterViews.get(k.remoteJid)!.push(sid)
+          }
+          continue
+        }
+        if (!k?.id) continue
         if (!byChat.has(k.remoteJid)) byChat.set(k.remoteJid, [])
-        byChat.get(k.remoteJid).push(k)
+        byChat.get(k.remoteJid)!.push(k)
       }
       for (const [chatJid, list] of byChat.entries()) {
         const participant = list[0].participant
@@ -3130,6 +3563,12 @@ export function makeWASocket(connectionOptions: any = {}) {
           list.map(x => x.id),
           { type: 'read', ...(participant ? { participant } : {}) }
         ).catch(() => {})
+      }
+      for (const [newsletterJid, serverIds] of newsletterViews.entries()) {
+        await client.newsletter.sendViewReceipt({
+          newsletterJid,
+          itemServerIds: serverIds
+        }).catch(() => {})
       }
     },
 
@@ -3270,6 +3709,8 @@ export function makeWASocket(connectionOptions: any = {}) {
       const rawPlainMsg = toPlainMessageObject(event.message)
       if (!shouldForwardIncomingMessage(rawPlainMsg)) return
       const plainMsg = normalizeIncomingButtonResponse(rawPlainMsg)
+      const isNewsletterMsg = Boolean(k.isNewsletter || isNewsletterJid(String(k.remoteJid)))
+      const serverId = k.serverId ?? (k.server_id !== undefined ? Number(k.server_id) : undefined)
       const webMsgObj = {
         key: {
           remoteJid: k.remoteJid,
@@ -3284,9 +3725,17 @@ export function makeWASocket(connectionOptions: any = {}) {
         pushName: event.pushName || (k.fromMe ? sock.user?.name : undefined) || undefined,
         ...(k.participant ? { participant: k.participant } : {})
       }
-      const webMsg = proto?.WebMessageInfo?.fromObject
+      const webMsg: any = proto?.WebMessageInfo?.fromObject
         ? proto.WebMessageInfo.fromObject(webMsgObj)
         : webMsgObj
+      if (isNewsletterMsg && webMsg?.key) {
+        webMsg.key.isNewsletter = true
+        if (serverId !== undefined && Number.isFinite(Number(serverId))) {
+          webMsg.key.serverId = Number(serverId)
+          webMsg.key.server_id = String(serverId)
+          webMsg.newsletterServerId = Number(serverId)
+        }
+      }
       ev.emit('messages.upsert', {
         messages: [webMsg],
         type: event.offline ? 'append' : 'notify'
@@ -3425,6 +3874,49 @@ export function makeWASocket(connectionOptions: any = {}) {
     if (event.kind === 'lid_change' && event.oldLidJid && event.newLidJid) {
       const pn = sock.isLid?.[event.oldLidJid]
       if (pn) rememberLidPair(event.newLidJid, pn)
+    }
+  })
+
+  client.on('newsletter', (event) => {
+    ev.emit('newsletter.update', event)
+  })
+
+  client.on('newsletter_message_update', (event) => {
+    const upd: any = event?.update
+    ev.emit('newsletter.update', event)
+    if (upd?.kind === 'reaction') {
+      ev.emit('newsletter.reaction', {
+        id: event.chatJid,
+        server_id: event.parentMessageServerId !== undefined ? String(event.parentMessageServerId) : undefined,
+        reaction: upd.reactions,
+        revoked: Boolean(upd.revoked),
+        isSender: Boolean(upd.isSender)
+      })
+    } else if (upd?.kind === 'views_update' || upd?.views !== undefined) {
+      ev.emit('newsletter.view', {
+        id: event.chatJid,
+        server_id: event.parentMessageServerId !== undefined ? String(event.parentMessageServerId) : undefined,
+        count: upd.views
+      })
+    } else if (upd?.kind === 'edit' && upd.message) {
+      ev.emit('messages.update', [{
+        key: {
+          remoteJid: event.chatJid,
+          id: event.stanzaId,
+          isNewsletter: true,
+          ...(event.parentMessageServerId !== undefined ? { serverId: event.parentMessageServerId, server_id: String(event.parentMessageServerId) } : {})
+        },
+        update: { message: toPlainMessageObject(upd.message) }
+      }])
+    } else if (upd?.kind === 'revoke') {
+      ev.emit('message.delete', {
+        keys: [{
+          remoteJid: event.chatJid,
+          id: event.stanzaId,
+          isNewsletter: true,
+          ...(event.parentMessageServerId !== undefined ? { serverId: event.parentMessageServerId, server_id: String(event.parentMessageServerId) } : {})
+        }]
+      })
     }
   })
 
