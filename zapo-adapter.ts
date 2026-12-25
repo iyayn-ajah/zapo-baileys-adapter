@@ -35,7 +35,9 @@ import {
   isBotJid,
   isHostedDeviceJid,
   buildDeviceJid,
-  WA_BROWSERS
+  WA_BROWSERS,
+  registerMexArgoWireType,
+  listMexArgoWireTypeNames
 } from 'zapo-js-core'
 import {
   createZapoStore,
@@ -74,6 +76,8 @@ export {
   isBotJid,
   isHostedDeviceJid,
   buildDeviceJid,
+  registerMexArgoWireType,
+  listMexArgoWireTypeNames,
   createZapoStore,
   createZapoFileBackend,
   createZapoSqliteStore,
@@ -2246,6 +2250,224 @@ function resolveNewsletterServerId(targetKey: any): number | null {
   return null
 }
 
+const LEGACY_NEWSLETTER_METADATA_QUERY_IDS = ['6563316087068696', '6620195908089573']
+const ZAPO_FETCH_NEWSLETTER_DOC_ID = '27456920720571478'
+
+function isMissingMexArgoWireError(err: any): boolean {
+  const msg = String(err?.message || err || '')
+  return /argo response has no known wire type|mex\/FetchNewsletter argo decode failed/i.test(msg)
+}
+
+function nodeContentToUint8(content: any): Uint8Array {
+  if (content instanceof Uint8Array) return content
+  if (Buffer.isBuffer(content)) return new Uint8Array(content.buffer, content.byteOffset, content.byteLength)
+  if (typeof content === 'string') return new Uint8Array(Buffer.from(content, 'utf8'))
+  return new Uint8Array(0)
+}
+
+function findStanzaChild(node: any, tag: string): any {
+  const content = node?.content
+  if (!Array.isArray(content)) return undefined
+  for (let i = 0; i < content.length; i++) {
+    if (content[i]?.tag === tag) return content[i]
+  }
+  return undefined
+}
+
+function decodeSelfDescribingMexArgo(bytes: Uint8Array): { data: any; errors: any[] } | null {
+  if (!(bytes instanceof Uint8Array) || bytes.length === 0) return null
+  const flags = bytes[0]
+  const inlineEverything = (flags & 0x01) !== 0
+  const selfDescribing = (flags & 0x02) !== 0
+  const nullTerminatedStrings = (flags & 0x10) !== 0
+  const noDeduplication = (flags & 0x20) !== 0
+  const hasUserFlags = (flags & 0x40) !== 0
+  const headerContinuation = (flags & 0x80) !== 0
+  if (!selfDescribing || headerContinuation) return null
+
+  const td = new TextDecoder()
+  const makeReader = (buf: Uint8Array, start = 0) => {
+    let pos = start
+    let view: DataView | null = null
+    return {
+      get pos() { return pos },
+      get end() { return buf.length },
+      byte() {
+        if (pos >= buf.length) throw new Error('mex argo: reader out of bounds')
+        return buf[pos++]
+      },
+      take(len: number) {
+        if (len < 0 || pos + len > buf.length) throw new Error('mex argo: reader out of bounds')
+        const sub = buf.subarray(pos, pos + len)
+        pos += len
+        return sub
+      },
+      uvarint() {
+        let value = 0
+        let scale = 1
+        let b = 0
+        do {
+          if (pos >= buf.length) throw new Error('mex argo: reader out of bounds')
+          b = buf[pos++]
+          value += (b & 0x7f) * scale
+          scale *= 128
+        } while (b & 0x80)
+        return value
+      },
+      label() {
+        const z = this.uvarint()
+        return z % 2 === 0 ? z / 2 : -((z + 1) / 2)
+      },
+      float64() {
+        if (pos + 8 > buf.length) throw new Error('mex argo: reader out of bounds')
+        if (!view) view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
+        const v = view.getFloat64(pos, true)
+        pos += 8
+        return v
+      }
+    }
+  }
+
+  const rootReader = makeReader(bytes, 1)
+  if (hasUserFlags) {
+    let more = true
+    while (more) more = (rootReader.byte() & 1) === 1
+  }
+
+  let core: ReturnType<typeof makeReader>
+  let slices: Uint8Array[] = []
+  if (inlineEverything) {
+    core = rootReader
+  } else {
+    const segments: Uint8Array[] = []
+    while (rootReader.pos < rootReader.end) {
+      segments.push(rootReader.take(rootReader.label()))
+    }
+    if (!segments.length) throw new Error('mex argo: missing core segment')
+    core = makeReader(segments[segments.length - 1])
+    slices = segments.slice(0, -1)
+  }
+
+  const blocks = new Map<string, { reader: ReturnType<typeof makeReader>; dedupe: boolean; seen: Array<string | Uint8Array> }>()
+  let nextSlice = 0
+  const useBlock = (key: string, dedupe: boolean) => {
+    const existing = blocks.get(key)
+    if (existing) return existing
+    let reader: ReturnType<typeof makeReader>
+    if (inlineEverything) {
+      reader = core
+    } else {
+      if (nextSlice >= slices.length) throw new Error(`mex argo: block '${key}' has no payload slice left`)
+      reader = makeReader(slices[nextSlice++])
+    }
+    const block = { reader, dedupe: dedupe && !noDeduplication, seen: [] as Array<string | Uint8Array> }
+    blocks.set(key, block)
+    return block
+  }
+  const readBlockBytes = (block: { reader: ReturnType<typeof makeReader>; dedupe: boolean; seen: Array<string | Uint8Array> }) => {
+    const label = core.label()
+    if (block.dedupe && label < -3) {
+      const prev = block.seen[-label - 4]
+      if (prev === undefined || typeof prev === 'string') throw new Error('mex argo: invalid bytes backreference')
+      return prev
+    }
+    const val = block.reader.take(label)
+    if (block.dedupe) block.seen.push(val)
+    return val
+  }
+  const readBlockString = (block: { reader: ReturnType<typeof makeReader>; dedupe: boolean; seen: Array<string | Uint8Array> }) => {
+    const label = core.label()
+    if (block.dedupe && label < -3) {
+      const prev = block.seen[-label - 4]
+      if (prev === undefined || typeof prev !== 'string') throw new Error('mex argo: invalid string backreference')
+      return prev
+    }
+    const val = td.decode(block.reader.take(label))
+    if (nullTerminatedStrings && block.reader.byte() !== 0) throw new Error('mex argo: missing string terminator')
+    if (block.dedupe) block.seen.push(val)
+    return val
+  }
+  const readDesc = (): any => {
+    const marker = core.label()
+    switch (marker) {
+      case -1: return null
+      case 0: return false
+      case 1: return true
+      case 2: {
+        const len = core.label()
+        const blk = useBlock('String', true)
+        const obj: Record<string, any> = {}
+        for (let i = 0; i < len; i++) obj[readBlockString(blk)] = readDesc()
+        return obj
+      }
+      case 3: {
+        const len = core.label()
+        const arr = new Array(len)
+        for (let i = 0; i < len; i++) arr[i] = readDesc()
+        return arr
+      }
+      case 4: return readBlockString(useBlock('String', true))
+      case 5: return readBlockBytes(useBlock('Bytes', true))
+      case 6: return useBlock('Int', false).reader.label()
+      case 7: return useBlock('Float', false).reader.float64()
+      default: throw new Error(`mex argo: unknown self-describing marker ${marker}`)
+    }
+  }
+
+  const decoded = readDesc()
+  if (decoded && typeof decoded === 'object' && !Array.isArray(decoded)) {
+    return {
+      data: 'data' in decoded ? decoded.data : decoded,
+      errors: Array.isArray(decoded.errors) ? decoded.errors : []
+    }
+  }
+  return { data: decoded, errors: [] }
+}
+
+function parseRawNewsletterEnvelope(envelope: any): any {
+  if (!envelope || typeof envelope !== 'object') return null
+  const meta = envelope.thread_metadata
+  const viewer = envelope.viewer_metadata
+  const name = meta?.name
+  const description = meta?.description
+  const toNum = (v: any): number | undefined => {
+    if (v === undefined || v === null || v === '') return undefined
+    const n = Number(v)
+    return Number.isFinite(n) ? n : undefined
+  }
+  const parsePic = (raw: any) => {
+    if (!raw || (!raw.id && !raw.direct_path)) return undefined
+    return { id: raw.id, directPath: raw.direct_path }
+  }
+  let mutedAdmin: boolean | undefined
+  let mutedFollower: boolean | undefined
+  for (const setting of viewer?.settings || []) {
+    if (setting?.type === 'MUTE_ADMIN_ACTIVITY') mutedAdmin = setting.value === 'ON'
+    else if (setting?.type === 'MUTE_FOLLOWER_ACTIVITY') mutedFollower = setting.value === 'ON'
+  }
+  if (mutedFollower === undefined && typeof viewer?.mute === 'string') {
+    mutedFollower = viewer.mute.toUpperCase() === 'ON'
+  }
+  return {
+    jid: envelope.id || '',
+    state: envelope.state?.type || 'ACTIVE',
+    creationTime: toNum(meta?.creation_time),
+    name: name?.text,
+    nameUpdateTime: toNum(name?.update_time),
+    description: description?.text,
+    descriptionUpdateTime: toNum(description?.update_time),
+    picture: parsePic(meta?.picture),
+    preview: parsePic(meta?.preview),
+    invite: meta?.invite,
+    handle: meta?.handle,
+    subscribersCount: toNum(meta?.subscribers_count),
+    verification: meta?.verification,
+    viewerRole: viewer?.role,
+    mutedAdmin,
+    mutedFollower
+  }
+}
+
 const NEWSLETTER_DISALLOWED_CONTEXT_KEYS = [
   'quotedMessageId',
   'quotedMessage',
@@ -2848,6 +3070,152 @@ export function makeWASocket(connectionOptions: any = {}) {
       })
     } catch {
       // Ignore cache sync errors to avoid disrupting primary flow
+    }
+  }
+
+  async function queryNewsletterMetadataViaMex(
+    queryId: string,
+    key: string,
+    keyType: string,
+    opts?: any,
+    includeModernFlags = false
+  ): Promise<{ ok: boolean; metadata?: any; argoCapture?: any }> {
+    const variables = {
+      input: {
+        key,
+        type: keyType,
+        view_role: opts?.viewRole ?? 'SUBSCRIBER'
+      },
+      fetch_viewer_metadata: opts?.fetchViewerMetadata ?? true,
+      fetch_full_image: opts?.fetchFullImage ?? keyType !== 'INVITE',
+      fetch_creation_time: opts?.fetchCreationTime ?? true,
+      ...(includeModernFlags ? {
+        fetch_wamo_sub: opts?.fetchWamoSub ?? false,
+        fetch_status_metadata: false,
+        fetch_pinned_messages: true
+      } : {})
+    }
+    const payload = includeModernFlags
+      ? JSON.stringify({ queryId, variables })
+      : JSON.stringify({ variables })
+    const response: any = await (client as any).queryWithContext('newsletter.fetch.mex', {
+      tag: 'iq',
+      attrs: {
+        to: S_WHATSAPP_NET,
+        type: 'get',
+        xmlns: 'w:mex'
+      },
+      content: [
+        {
+          tag: 'query',
+          attrs: { query_id: queryId },
+          content: Buffer.from(payload, 'utf8')
+        }
+      ]
+    })
+    if (response?.attrs?.type === 'error') {
+      const errNode = findStanzaChild(response, 'error')
+      const code = errNode?.attrs?.code || ''
+      const text = errNode?.attrs?.text || ''
+      throw new Error(`mex/FetchNewsletter(${queryId}) iq error${code ? ` ${code}` : ''}${text ? `: ${text}` : ''}`)
+    }
+    const resultNode = findStanzaChild(response, 'result')
+    if (!resultNode) {
+      throw new Error(`mex/FetchNewsletter(${queryId}) response missing <result>`)
+    }
+    const format = resultNode.attrs?.format ?? 'json'
+    const rawBytes = nodeContentToUint8(resultNode.content)
+    if (format === 'argo') {
+      const decoded = decodeSelfDescribingMexArgo(rawBytes)
+      if (decoded) {
+        if (decoded.errors?.length) {
+          const summary = decoded.errors.map((e: any) => `${e?.extensions?.error_code ?? e?.extensions?.code ?? '?'}: ${e?.message ?? '?'}`).join('; ')
+          throw new Error(`mex/FetchNewsletter(${queryId}) errors: ${summary}`)
+        }
+        const env = decoded.data?.xwa2_newsletter
+        if (!env) throw new Error(`mex/FetchNewsletter(${queryId}) returned no xwa2_newsletter envelope`)
+        return { ok: true, metadata: parseRawNewsletterEnvelope(env) }
+      }
+      return {
+        ok: false,
+        argoCapture: {
+          queryId,
+          length: rawBytes.length,
+          flags: rawBytes.length ? `0x${rawBytes[0].toString(16).padStart(2, '0')}` : 'none',
+          base64: Buffer.from(rawBytes).toString('base64'),
+          bytes: rawBytes
+        }
+      }
+    }
+    const json = JSON.parse(Buffer.from(rawBytes).toString('utf8'))
+    if (Array.isArray(json?.errors) && json.errors.length > 0) {
+      const summary = json.errors
+        .map((e: any) => `${e?.extensions?.error_code ?? '?'}: ${e?.message ?? '?'} @${(e?.path || []).join('.')}`)
+        .join('; ')
+      throw new Error(`mex/FetchNewsletter(${queryId}) errors: ${summary}`)
+    }
+    const env = json?.data?.xwa2_newsletter
+    if (!env) throw new Error(`mex/FetchNewsletter(${queryId}) returned no xwa2_newsletter envelope`)
+    return { ok: true, metadata: parseRawNewsletterEnvelope(env) }
+  }
+
+  async function fetchNewsletterMetadataWithFallback(key: string, keyType: string, opts?: any): Promise<any> {
+    try {
+      return keyType === 'INVITE'
+        ? await client.newsletter.fetchByInvite(key, opts)
+        : await client.newsletter.fetch(key, opts)
+    } catch (primaryErr: any) {
+      if (!isMissingMexArgoWireError(primaryErr)) throw primaryErr
+      const argoCaptures: any[] = []
+      const fallbackErrors: string[] = []
+      if (typeof (client as any).queryWithContext === 'function') {
+        for (const queryId of LEGACY_NEWSLETTER_METADATA_QUERY_IDS) {
+          try {
+            const res = await queryNewsletterMetadataViaMex(queryId, key, keyType, opts, false)
+            if (res.ok && res.metadata) return res.metadata
+            if (res.argoCapture) argoCaptures.push(res.argoCapture)
+          } catch (err: any) {
+            fallbackErrors.push(err?.message || String(err))
+          }
+        }
+      }
+      if (keyType === 'JID') {
+        try {
+          const list = await client.newsletter.listSubscribed()
+          const target = normalizeNewsletterJid(key)
+          const found = (list || []).find((item: any) => item?.jid === target)
+          if (found) return found
+        } catch {}
+      }
+      if (typeof (client as any).queryWithContext === 'function') {
+        try {
+          const res = await queryNewsletterMetadataViaMex(ZAPO_FETCH_NEWSLETTER_DOC_ID, key, keyType, opts, true)
+          if (res.ok && res.metadata) return res.metadata
+          if (res.argoCapture) argoCaptures.push(res.argoCapture)
+        } catch (err: any) {
+          fallbackErrors.push(err?.message || String(err))
+        }
+      }
+      const primaryCapture = argoCaptures.find(c => c.queryId === ZAPO_FETCH_NEWSLETTER_DOC_ID) || argoCaptures[0]
+      if (primaryCapture) {
+        console.warn('[zapo-adapter] FetchNewsletter argo capture (register via registerMexArgoWireType):', {
+          queryId: primaryCapture.queryId,
+          flags: primaryCapture.flags,
+          bytes: primaryCapture.length,
+          base64: primaryCapture.base64
+        })
+        primaryErr.rawArgoQueryId = primaryCapture.queryId
+        primaryErr.rawArgoFlags = primaryCapture.flags
+        primaryErr.rawArgoBytes = primaryCapture.bytes
+        primaryErr.rawArgoBase64 = primaryCapture.base64
+      }
+      if (argoCaptures.length) {
+        primaryErr.argoCaptures = argoCaptures.map(({ bytes, ...rest }) => rest)
+      }
+      if (fallbackErrors.length) {
+        primaryErr.fallbackErrors = fallbackErrors
+      }
+      throw primaryErr
     }
   }
 
@@ -3747,17 +4115,17 @@ export function makeWASocket(connectionOptions: any = {}) {
       if (key === undefined && type !== undefined) {
         const raw = String(type).trim()
         if (raw.endsWith('@newsletter')) {
-          const meta = await client.newsletter.fetch(raw)
+          const meta = await fetchNewsletterMetadataWithFallback(raw, 'JID')
           return mapNewsletterMetadataToBaileys(meta)
         }
-        const meta = await client.newsletter.fetchByInvite(extractNewsletterInviteCode(raw))
+        const meta = await fetchNewsletterMetadataWithFallback(extractNewsletterInviteCode(raw), 'INVITE')
         return mapNewsletterMetadataToBaileys(meta)
       }
       const mode = String(type || 'jid').toLowerCase()
       const opts = role ? { viewRole: role } : undefined
       const meta = mode === 'invite'
-        ? await client.newsletter.fetchByInvite(extractNewsletterInviteCode(key), opts)
-        : await client.newsletter.fetch(normalizeNewsletterJid(key), opts)
+        ? await fetchNewsletterMetadataWithFallback(extractNewsletterInviteCode(key), 'INVITE', opts)
+        : await fetchNewsletterMetadataWithFallback(normalizeNewsletterJid(key), 'JID', opts)
       return mapNewsletterMetadataToBaileys(meta)
     },
 
@@ -3852,7 +4220,7 @@ export function makeWASocket(connectionOptions: any = {}) {
     },
 
     async newsletterSubscribers(jid: string) {
-      const meta = await client.newsletter.fetch(normalizeNewsletterJid(jid))
+      const meta = await fetchNewsletterMetadataWithFallback(normalizeNewsletterJid(jid), 'JID')
       return { subscribers: meta?.subscribersCount ?? 0 }
     },
 
@@ -3901,7 +4269,7 @@ export function makeWASocket(connectionOptions: any = {}) {
       const first = String(typeOrJid || '')
       if (first.toLowerCase() === 'jid' || first.toLowerCase() === 'invite') {
         const newsletterJid = first.toLowerCase() === 'invite'
-          ? (await client.newsletter.fetchByInvite(extractNewsletterInviteCode(keyOrCount)))?.jid
+          ? (await fetchNewsletterMetadataWithFallback(extractNewsletterInviteCode(keyOrCount), 'INVITE'))?.jid
           : normalizeNewsletterJid(keyOrCount)
         if (!newsletterJid) throw new Error('Could not resolve newsletter JID')
         return await client.newsletter.fetchMessages({
@@ -3963,7 +4331,7 @@ export function makeWASocket(connectionOptions: any = {}) {
     async profilePictureUrl(jid, type = 'image') {
       if (isNewsletterJid(String(jid || ''))) {
         try {
-          const meta = await client.newsletter.fetch(normalizeNewsletterJid(jid))
+          const meta = await fetchNewsletterMetadataWithFallback(normalizeNewsletterJid(jid), 'JID')
           const pic = type === 'image' ? (meta?.picture || meta?.preview) : (meta?.preview || meta?.picture)
           if (pic?.directPath) {
             return pic.directPath.startsWith('http')
