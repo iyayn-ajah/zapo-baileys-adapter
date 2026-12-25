@@ -2298,6 +2298,80 @@ function resolveNewsletterServerId(targetKey: any): number | null {
 const LEGACY_NEWSLETTER_METADATA_QUERY_IDS = ['6563316087068696', '6620195908089573']
 const ZAPO_FETCH_NEWSLETTER_DOC_ID = '27456920720571478'
 
+const argoStr = (key = 'String') => ({ type: 'BLOCK' as const, key, dedupe: true, of: { type: 'STRING' as const } })
+const argoNull = (of: any) => ({ type: 'NULLABLE' as const, of })
+const argoField = (name: string, of: any, omittable = false) => ({ name, of, omittable })
+const argoRec = (fields: any[]) => ({ type: 'RECORD' as const, fields })
+const argoNewsletterPicWire = () => argoNull(argoRec([
+  argoField('id', argoNull(argoStr('ID'))),
+  argoField('type', argoNull(argoStr('XWA2PictureType'))),
+  argoField('direct_path', argoNull(argoStr()))
+]))
+const argoNewsletterTextWire = () => argoNull(argoRec([
+  argoField('id', argoNull(argoStr('ID'))),
+  argoField('text', argoNull(argoStr())),
+  argoField('update_time', argoNull(argoStr()))
+]))
+
+// Verified against real 562B format="argo" (flags=0x04) FetchNewsletter response from docId 27456920720571478.
+export const FETCH_NEWSLETTER_ARGO_WIRE: any = argoRec([
+  argoField('data', argoNull(argoRec([
+    argoField('xwa2_newsletter', argoNull(argoRec([
+      argoField('id', argoStr('ID')),
+      argoField('state', argoNull(argoRec([
+        argoField('type', argoNull(argoStr('XWA2NewsletterStateType')))
+      ]))),
+      argoField('thread_metadata', argoNull(argoRec([
+        argoField('creation_time', argoNull(argoStr()), true),
+        argoField('name', argoNewsletterTextWire()),
+        argoField('picture', argoNewsletterPicWire(), true),
+        argoField('preview', argoNewsletterPicWire()),
+        argoField('description', argoNewsletterTextWire()),
+        argoField('invite', argoNull(argoStr())),
+        argoField('handle', argoNull(argoStr())),
+        argoField('subscribers_count', argoNull(argoStr())),
+        argoField('verification', argoNull(argoStr('XWA2NewsletterVerificationState'))),
+        argoField('settings', argoNull(argoRec([
+          argoField('reaction_codes', argoNull(argoRec([
+            argoField('value', argoNull(argoStr('XWA2NewsletterReactionCodesSettingValue')))
+          ])))
+        ]))),
+        argoField('wamo_sub', argoNull(argoRec([
+          argoField('plan_id', argoNull(argoStr()))
+        ])), true),
+        argoField('pinned_messages', argoNull({
+          type: 'ARRAY',
+          of: argoRec([
+            argoField('message_id', argoNull(argoStr())),
+            argoField('expiry_ts', argoNull(argoStr()))
+          ])
+        }), true)
+      ]))),
+      argoField('viewer_metadata', argoNull(argoRec([
+        argoField('role', argoNull(argoStr('XWA2NewsletterRole'))),
+        argoField('settings', argoNull({
+          type: 'ARRAY',
+          of: argoRec([
+            argoField('type', argoNull(argoStr('XWA2NewsletterMuteSettingType'))),
+            argoField('value', argoNull(argoStr('XWA2NewsletterMuteSettingValue')))
+          ])
+        })),
+        argoField('wamo_sub_status', argoNull(argoStr('XWA2NewsletterWamoSubStatus')), true)
+      ])), true),
+      argoField('status_metadata', argoNull(argoRec([
+        argoField('last_status_sent_time', argoNull(argoStr())),
+        argoField('last_status_server_id', argoNull(argoStr()))
+      ])), true)
+    ])))
+  ]))),
+  argoField('errors', argoNull({ type: 'ARRAY', of: { type: 'ERROR' } }), true),
+  argoField('extensions', { type: 'EXTENSIONS' }, true)
+])
+
+if (typeof registerMexArgoWireType === 'function') {
+  registerMexArgoWireType('FetchNewsletter', FETCH_NEWSLETTER_ARGO_WIRE)
+}
+
 function isMissingMexArgoWireError(err: any): boolean {
   const msg = String(err?.message || err || '')
   return /argo response has no known wire type|mex\/FetchNewsletter argo decode failed/i.test(msg)
