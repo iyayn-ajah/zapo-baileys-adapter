@@ -1,6 +1,6 @@
 {
   "name": "zapo-baileys",
-  "version": "1.2.3",
+  "version": "1.2.4",
   "description": "Drop-in Baileys-compatible WASocket adapter and persistent file store built on top of zapo-js",
   "type": "module",
   "main": "./zapo-adapter.js",
