@@ -398,6 +398,12 @@ const INTERNAL_SYNC_PROTOCOL_TYPES = new Set([
   44  // GROUP_ROOT_KEY_SHARE
 ])
 
+const VIEW_ONCE_KEYS = new Set([
+  'viewOnceMessage',
+  'viewOnceMessageV2',
+  'viewOnceMessageV2Extension'
+])
+
 const MESSAGE_ENVELOPE_KEYS = new Set([
   'ephemeralMessage',
   'viewOnceMessage',
@@ -406,7 +412,14 @@ const MESSAGE_ENVELOPE_KEYS = new Set([
   'documentWithCaptionMessage',
   'deviceSentMessage',
   'editedMessage',
-  'associatedChildMessage'
+  'associatedChildMessage',
+  'botForwardedMessage',
+  'groupStatusMessage',
+  'groupStatusMessageV2',
+  'groupMentionedMessage',
+  'botInvokeMessage',
+  'lottieStickerMessage',
+  'audioStickerMessage'
 ])
 
 function toPlainMessageObject(raw) {
@@ -529,10 +542,21 @@ export function getContentType(message) {
 
 export function normalizeMessageContent(message) {
   if (!message || typeof message !== 'object') return undefined
+  let cur = message.__zapoRaw || message.__rvoRaw || message
+  for (let depth = 0; cur && typeof cur === 'object' && depth < 12; depth++) {
+    const envKey = Object.keys(cur).find(
+      (k) => MESSAGE_ENVELOPE_KEYS.has(k) && cur[k] && typeof cur[k] === 'object' && cur[k].message && typeof cur[k].message === 'object'
+    )
+    if (envKey) {
+      cur = cur[envKey].message
+      continue
+    }
+    break
+  }
   try {
-    return unwrapMessage(message) || message
+    return unwrapMessage(cur) || cur
   } catch {
-    return message
+    return cur
   }
 }
 
@@ -685,6 +709,151 @@ export async function encryptedStream(inputStream, mediaType = 'sticker', option
   }
 }
 
+const MEDIA_PROTO_KEY_MAP = {
+  image: 'imageMessage',
+  video: 'videoMessage',
+  gif: 'videoMessage',
+  ptv: 'ptvMessage',
+  audio: 'audioMessage',
+  ptt: 'audioMessage',
+  sticker: 'stickerMessage',
+  document: 'documentMessage',
+  'group-history': 'messageHistoryBundle'
+}
+
+const VAULT_LIMIT = 3000
+const VAULT_RECENT_LIMIT = 400
+
+if (!globalThis.__zapoMediaVault) {
+  globalThis.__zapoMediaVault = {
+    byId: new Map(),
+    byHash: new Map(),
+    byThumb: new Map(),
+    recent: [],
+    sockets: new Set(),
+    recentSeen: new WeakSet(),
+    decodedSeen: new WeakSet(),
+    decodePatched: false
+  }
+}
+const _mediaVault = globalThis.__zapoMediaVault
+
+function vaultSetLimited(map, key, value, limit = VAULT_LIMIT) {
+  if (!key) return
+  map.delete(key)
+  map.set(key, value)
+  while (map.size > limit) {
+    map.delete(map.keys().next().value)
+  }
+}
+
+function vaultPushRecent(record) {
+  if (!record || _mediaVault.recentSeen.has(record)) return
+  _mediaVault.recentSeen.add(record)
+  _mediaVault.recent.push(record)
+  while (_mediaVault.recent.length > VAULT_RECENT_LIMIT) {
+    _mediaVault.recent.shift()
+  }
+}
+
+function coerceMediaBytes(val) {
+  if (!val) return undefined
+  if (Buffer.isBuffer(val)) return new Uint8Array(val.buffer, val.byteOffset, val.byteLength)
+  if (val instanceof Uint8Array) return val
+  if (ArrayBuffer.isView(val)) return new Uint8Array(val.buffer, val.byteOffset, val.byteLength)
+  if (val instanceof ArrayBuffer || (typeof SharedArrayBuffer !== 'undefined' && val instanceof SharedArrayBuffer)) {
+    return new Uint8Array(val)
+  }
+  if (typeof val === 'string') {
+    try {
+      const buf = Buffer.from(val, 'base64')
+      return buf.length ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength) : undefined
+    } catch {
+      return undefined
+    }
+  }
+  if (val?.type === 'Buffer' && (Array.isArray(val.data) || typeof val.data === 'string')) {
+    const buf = typeof val.data === 'string' ? Buffer.from(val.data, 'base64') : Buffer.from(val.data)
+    return buf.length ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength) : undefined
+  }
+  if (typeof val === 'object') {
+    const keys = Object.keys(val)
+    if (keys.length > 0 && keys.every(k => /^\d+$/.test(k))) {
+      const sorted = keys.sort((a, b) => Number(a) - Number(b))
+      return new Uint8Array(sorted.map(k => Number(val[k]) & 0xff))
+    }
+  }
+  return undefined
+}
+
+function isLongLike(val) {
+  return Boolean(
+    val !== null &&
+    typeof val === 'object' &&
+    typeof val.low === 'number' &&
+    typeof val.high === 'number' &&
+    (val.unsigned === undefined || typeof val.unsigned === 'boolean')
+  )
+}
+
+function longLikeToNumber(val) {
+  const low = val.low >>> 0
+  if (val.unsigned === false) return val.high * 4294967296 + low
+  return (val.high >>> 0) * 4294967296 + low
+}
+
+function reviveLongValues(val, depth = 0) {
+  if (!val || typeof val !== 'object' || depth > 8) return val
+  if (Buffer.isBuffer(val) || val instanceof Uint8Array) return val
+  if (isLongLike(val)) {
+    return typeof val.toNumber === 'function' ? val.toNumber() : longLikeToNumber(val)
+  }
+  if (Array.isArray(val)) return val.map(v => reviveLongValues(v, depth + 1))
+  let changed = false
+  const out = {}
+  for (const k of Object.keys(val)) {
+    const v = val[k]
+    const revived = reviveLongValues(v, depth + 1)
+    if (revived !== v) changed = true
+    out[k] = revived
+  }
+  return changed ? out : val
+}
+
+function cloneMediaProtoValue(val, depth = 0) {
+  if (!val || typeof val !== 'object' || depth > 12) return val
+  if (isLongLike(val)) {
+    return typeof val.toNumber === 'function' ? val.toNumber() : longLikeToNumber(val)
+  }
+  if (Buffer.isBuffer(val) || val instanceof Uint8Array) {
+    return new Uint8Array(val)
+  }
+  if (Array.isArray(val)) return val.map(v => cloneMediaProtoValue(v, depth + 1))
+  const out = {}
+  for (const k of Object.keys(val)) {
+    if (k.startsWith('$') || k === '__zapoRaw' || k === '__rvoRaw') continue
+    out[k] = cloneMediaProtoValue(val[k], depth + 1)
+  }
+  return out
+}
+
+function hashThumbBytes(val) {
+  const bytes = coerceMediaBytes(val)
+  if (!bytes?.length) return ''
+  return crypto.createHash('sha1').update(bytes).digest('hex')
+}
+
+function extractDirectPathFromUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return undefined
+  try {
+    const parsed = new URL(rawUrl)
+    if (parsed.protocol === 'https:' && parsed.hostname.endsWith('.whatsapp.net')) {
+      return `${parsed.pathname}${parsed.search}`
+    }
+  } catch {}
+  return undefined
+}
+
 function inferMediaTypeFromObject(obj) {
   if (!obj || typeof obj !== 'object') return null
   if (obj.imageMessage) return 'image'
@@ -693,47 +862,302 @@ function inferMediaTypeFromObject(obj) {
   if (obj.audioMessage) return obj.audioMessage.ptt ? 'ptt' : 'audio'
   if (obj.stickerMessage) return 'sticker'
   if (obj.documentMessage) return 'document'
+  if (obj.messageHistoryBundle) return 'group-history'
+  return null
+}
+
+function unwrapMediaPayload(rawMessage) {
+  if (!rawMessage || typeof rawMessage !== 'object') {
+    return { content: null, type: null, mediaType: null, body: null, isViewOnce: false, wrappers: [], hasKeys: false, hasPlaintextUrl: false }
+  }
+  let cur = rawMessage.__zapoRaw || rawMessage.__rvoRaw || rawMessage
+  if (cur?.message && typeof cur.message === 'object' && !inferMediaTypeFromObject(cur)) {
+    cur = cur.message.__zapoRaw || cur.message.__rvoRaw || cur.message
+  }
+  let isViewOnce = false
+  const wrappers = []
+  for (let depth = 0; cur && typeof cur === 'object' && depth < 12; depth++) {
+    const envKey = Object.keys(cur).find(
+      (k) => MESSAGE_ENVELOPE_KEYS.has(k) && cur[k] && typeof cur[k] === 'object' && cur[k].message && typeof cur[k].message === 'object'
+    )
+    if (envKey) {
+      if (VIEW_ONCE_KEYS.has(envKey)) {
+        isViewOnce = true
+        wrappers.push(envKey)
+      }
+      cur = cur[envKey].message
+      continue
+    }
+    try {
+      const unwrapped = unwrapMessage(cur)
+      if (unwrapped && typeof unwrapped === 'object' && unwrapped !== cur) {
+        cur = unwrapped
+        continue
+      }
+    } catch {}
+    break
+  }
+
+  const mediaType = inferMediaTypeFromObject(cur)
+  const type = mediaType
+    ? (mediaType === 'gif' || mediaType === 'video'
+        ? 'videoMessage'
+        : mediaType === 'ptt' || mediaType === 'audio'
+          ? 'audioMessage'
+          : MEDIA_PROTO_KEY_MAP[mediaType])
+    : null
+  const body = type && cur?.[type] && typeof cur[type] === 'object' ? cur[type] : null
+  if (body?.viewOnce === true) isViewOnce = true
+  const mediaKey = body ? coerceMediaBytes(body.mediaKey) : undefined
+  const directPath = body ? (body.directPath || extractDirectPathFromUrl(body.url)) : undefined
+  const hasKeys = Boolean(mediaKey?.length && directPath)
+  const hasPlaintextUrl = Boolean(!mediaKey?.length && (body?.directPath || body?.url))
+  return { content: cur, type, mediaType, body, isViewOnce, wrappers, hasKeys, hasPlaintextUrl }
+}
+
+function recordMediaInVault(id, key, message, timestamp = 0) {
+  if (!message || typeof message !== 'object') return null
+  const sourceMsg = message.__zapoRaw || message.__rvoRaw || message
+  const parsed = unwrapMediaPayload(sourceMsg)
+  if (!parsed.type || (!parsed.isViewOnce && !parsed.hasKeys && !parsed.hasPlaintextUrl)) return null
+
+  const existing = id ? _mediaVault.byId.get(id) : null
+  if (existing && existing.hasKeys && !parsed.hasKeys) {
+    return existing
+  }
+
+  const cloned = cloneMediaProtoValue(sourceMsg)
+  const tsNum = Number(timestamp)
+  const record = {
+    id: id || key?.id || null,
+    key: key ? cloneMediaProtoValue(key) : (id ? { id } : null),
+    message: cloned,
+    type: parsed.type,
+    isViewOnce: parsed.isViewOnce,
+    hasKeys: parsed.hasKeys,
+    hasPlaintextUrl: parsed.hasPlaintextUrl,
+    messageTimestamp: Number.isFinite(tsNum) && tsNum > 0 ? tsNum : Math.floor(Date.now() / 1000)
+  }
+
+  if (record.id) vaultSetLimited(_mediaVault.byId, record.id, record)
+  const sha = coerceMediaBytes(parsed.body?.fileSha256)
+  if (sha?.length) vaultSetLimited(_mediaVault.byHash, Buffer.from(sha).toString('hex'), record)
+  const tHash = hashThumbBytes(parsed.body?.jpegThumbnail)
+  if (tHash) vaultSetLimited(_mediaVault.byThumb, tHash, record)
+  if (parsed.hasKeys || parsed.isViewOnce) vaultPushRecent(record)
+  return record
+}
+
+function installProtoDecodeHook() {
+  if (_mediaVault.decodePatched) return
+  try {
+    const M = proto?.Message
+    if (M && typeof M.decode === 'function' && !M.__zapoVaultPatched) {
+      const origDecode = M.decode
+      M.decode = function (...args) {
+        const decoded = origDecode.apply(this, args)
+        try {
+          if (decoded && typeof decoded === 'object' && !_mediaVault.decodedSeen.has(decoded)) {
+            _mediaVault.decodedSeen.add(decoded)
+            const parsed = unwrapMediaPayload(decoded)
+            if (parsed.type && (parsed.isViewOnce || parsed.hasKeys)) {
+              const snap = cloneMediaProtoValue(decoded)
+              try {
+                Object.defineProperty(decoded, '__zapoRaw', {
+                  value: snap,
+                  enumerable: false,
+                  configurable: true
+                })
+              } catch {}
+              recordMediaInVault(null, null, snap)
+            }
+          }
+        } catch {}
+        return decoded
+      }
+      M.__zapoVaultPatched = true
+    }
+    _mediaVault.decodePatched = true
+  } catch {}
+}
+installProtoDecodeHook()
+
+function findDeepContextInfoForMedia(obj, visited = new Set(), depth = 0) {
+  if (!obj || typeof obj !== 'object' || depth > 8 || visited.has(obj)) return null
+  visited.add(obj)
+  if (obj.contextInfo && typeof obj.contextInfo === 'object' && (obj.contextInfo.stanzaId || obj.contextInfo.quotedMessage)) {
+    return obj.contextInfo
+  }
+  for (const k of Object.keys(obj)) {
+    if (k.startsWith('$') || k === 'quoted' || k === 'conn' || k === 'sock') continue
+    const v = obj[k]
+    if (v && typeof v === 'object') {
+      const found = findDeepContextInfoForMedia(v, visited, depth + 1)
+      if (found) return found
+    }
+  }
   return null
 }
 
 function wrapSingleMediaNode(mediaObj, mediaType) {
   if (!mediaObj) return null
-  if (mediaObj.imageMessage || mediaObj.videoMessage || mediaObj.audioMessage || mediaObj.stickerMessage || mediaObj.documentMessage || mediaObj.ptvMessage) {
+  if (mediaObj.imageMessage || mediaObj.videoMessage || mediaObj.audioMessage || mediaObj.stickerMessage || mediaObj.documentMessage || mediaObj.ptvMessage || mediaObj.messageHistoryBundle) {
     return mediaObj
   }
-  const keyMap = {
-    image: 'imageMessage',
-    video: 'videoMessage',
-    gif: 'videoMessage',
-    ptv: 'videoMessage',
-    audio: 'audioMessage',
-    ptt: 'audioMessage',
-    sticker: 'stickerMessage',
-    document: 'documentMessage'
-  }
-  const k = keyMap[mediaType]
+  const k = MEDIA_PROTO_KEY_MAP[mediaType]
   return k ? { [k]: mediaObj } : null
 }
 
 function ensureUint8(val) {
-  if (!val) return undefined
-  if (val instanceof Uint8Array && !Buffer.isBuffer(val)) return val
-  if (Buffer.isBuffer(val)) return new Uint8Array(val.buffer, val.byteOffset, val.byteLength)
-  if (typeof val === 'string') return new Uint8Array(Buffer.from(val, 'base64'))
-  return val
+  return coerceMediaBytes(val) ?? val
 }
 
 function normalizeMediaProtoFields(msgObj) {
   if (!msgObj || typeof msgObj !== 'object') return msgObj
-  const copy = { ...msgObj }
+  const copy = { ...reviveLongValues(msgObj) }
   for (const field of ['mediaKey', 'fileSha256', 'fileEncSha256']) {
-    if (copy[field] && typeof copy[field] === 'string') {
-      copy[field] = ensureUint8(copy[field])
-    } else if (Buffer.isBuffer(copy[field])) {
-      copy[field] = ensureUint8(copy[field])
-    }
+    const bytes = coerceMediaBytes(copy[field])
+    if (bytes) copy[field] = bytes
+  }
+  if (!copy.directPath && copy.url) {
+    const extracted = extractDirectPathFromUrl(copy.url)
+    if (extracted) copy.directPath = extracted
   }
   return copy
+}
+
+async function lookupMessageInZapoStores(stanzaId, preferredCtx) {
+  if (!stanzaId) return null
+  const targets = []
+  if (preferredCtx?.zapoStore) {
+    targets.push({ zapoStore: preferredCtx.zapoStore, sessionId: preferredCtx.sessionId || 'default', sock: preferredCtx.sock })
+  }
+  for (const entry of _mediaVault.sockets) {
+    if (!targets.some(t => t.zapoStore === entry.zapoStore && t.sessionId === entry.sessionId)) {
+      targets.push(entry)
+    }
+  }
+  for (const t of targets) {
+    try {
+      const msgStore = t.zapoStore?.store?.session?.(t.sessionId)?.messages
+      if (!msgStore || typeof msgStore.getById !== 'function') continue
+      const rec = await msgStore.getById(stanzaId)
+      if (!rec?.messageBytes) continue
+      const bytes = coerceMediaBytes(rec.messageBytes)
+      if (!bytes?.length || typeof proto?.Message?.decode !== 'function') continue
+      const decoded = proto.Message.decode(bytes)
+      if (!decoded) continue
+      const key = {
+        id: stanzaId,
+        remoteJid: rec.threadJid,
+        fromMe: Boolean(rec.fromMe),
+        ...(rec.participantJid ? { participant: rec.participantJid } : {})
+      }
+      recordMediaInVault(stanzaId, key, decoded, Math.floor(Number(rec.timestampMs || 0) / 1000))
+      return { message: decoded, key, sock: t.sock }
+    } catch {}
+  }
+  return null
+}
+
+async function collectMediaDownloadCandidates(message, ctx = {}) {
+  const candidates = []
+  const seen = new Set()
+  const add = (msgObj, keyObj = null, sockRef = null) => {
+    if (!msgObj || typeof msgObj !== 'object') return
+    const raw = msgObj.message ? (msgObj.message.__zapoRaw || msgObj.message.__rvoRaw || msgObj.message) : (msgObj.__zapoRaw || msgObj.__rvoRaw || msgObj)
+    const effectiveKey = keyObj || msgObj.key || null
+    if (!raw || typeof raw !== 'object' || seen.has(raw)) return
+    seen.add(raw)
+    candidates.push({ message: raw, key: effectiveKey, sock: sockRef || null })
+  }
+
+  // 1. Direct message passed by caller
+  add(message, message?.key)
+
+  // Check if direct message already carries decryptable keys or plaintext URL
+  const directParsed = unwrapMediaPayload(message)
+  if (directParsed.hasKeys || directParsed.hasPlaintextUrl) {
+    return candidates
+  }
+
+  // 2. If direct message is a reply wrapper with no media, inspect quoted message / contextInfo
+  const qMsg = message?.quoted
+  const ctxInfo = message?.msg?.contextInfo || message?.contextInfo || findDeepContextInfoForMedia(message?.message || message)
+  if (qMsg?.fakeObj?.message) add(qMsg.fakeObj.message, qMsg.fakeObj.key || qMsg.key)
+  if (qMsg?.message) add(qMsg.message, qMsg.key)
+  if (ctxInfo?.quotedMessage) add(ctxInfo.quotedMessage, qMsg?.fakeObj?.key || qMsg?.key)
+
+  const stanzaIds = [...new Set([
+    message?.key?.id,
+    message?.id,
+    qMsg?.id,
+    qMsg?.key?.id,
+    qMsg?.fakeObj?.key?.id,
+    ctxInfo?.stanzaId
+  ].filter(Boolean).map(String))]
+
+  // 3. Vault lookup by stanzaId + zapoStore SQLite/memory lookup (survives restarts!)
+  for (const sid of stanzaIds) {
+    const cached = _mediaVault.byId.get(sid)
+    if (cached) add(cached.message, cached.key)
+    const stored = await lookupMessageInZapoStores(sid, ctx)
+    if (stored) add(stored.message, stored.key, stored.sock)
+  }
+
+  // 4. Vault lookup by fileSha256 & jpegThumbnail SHA-1
+  const previewSources = [message?.message || message, qMsg?.fakeObj?.message, qMsg?.message, ctxInfo?.quotedMessage].filter(Boolean)
+  let wantedType = directParsed.type
+  for (const src of previewSources) {
+    const p = unwrapMediaPayload(src)
+    if (p.type && !wantedType) wantedType = p.type
+    const sha = coerceMediaBytes(p.body?.fileSha256)
+    if (sha?.length) {
+      const hit = _mediaVault.byHash.get(Buffer.from(sha).toString('hex'))
+      if (hit) add(hit.message, hit.key)
+    }
+    const tHash = hashThumbBytes(p.body?.jpegThumbnail)
+    if (tHash) {
+      const hit = _mediaVault.byThumb.get(tHash)
+      if (hit) add(hit.message, hit.key)
+    }
+  }
+
+  // 5. Recent vault fallback matching same chat and media type
+  const chatJid = message?.key?.remoteJid || message?.chat || qMsg?.chat || qMsg?.key?.remoteJid || ctxInfo?.remoteJid
+  if (wantedType) {
+    for (let i = _mediaVault.recent.length - 1; i >= 0; i--) {
+      const rec = _mediaVault.recent[i]
+      if (rec.type === wantedType && rec.hasKeys) {
+        if (!chatJid || !rec.key?.remoteJid || rec.key.remoteJid === chatJid || stanzaIds.includes(String(rec.id || ''))) {
+          add(rec.message, rec.key)
+          break
+        }
+      }
+    }
+  }
+
+  return candidates
+}
+
+async function persistMediaToZapoStore(zapoStore, sessionId, key, rawMessage, timestampSec) {
+  if (!key?.id || !key?.remoteJid || !rawMessage) return
+  try {
+    const msgStore = zapoStore?.store?.session?.(sessionId)?.messages
+    if (!msgStore || typeof msgStore.upsert !== 'function') return
+    if (typeof proto?.Message?.encode !== 'function') return
+    const bytes = proto.Message.encode(rawMessage).finish()
+    if (!bytes?.length) return
+    await msgStore.upsert({
+      id: key.id,
+      threadJid: key.remoteJid,
+      senderJid: key.participant || key.remoteJid,
+      participantJid: key.participant || null,
+      fromMe: Boolean(key.fromMe),
+      timestampMs: (Number(timestampSec) || Math.floor(Date.now() / 1000)) * 1000,
+      messageBytes: bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
+    })
+  } catch {}
 }
 
 export async function downloadContentFromMessage(mediaMessage, mediaType, options = {}) {
@@ -748,30 +1172,74 @@ export async function downloadContentFromMessage(mediaMessage, mediaType, option
 }
 
 export async function downloadMediaMessage(message, type = 'buffer', options = {}, ctx = {}) {
-  const msgObj = message?.message ? normalizeMessageContent(message.message) : normalizeMessageContent(message)
-  if (!msgObj) throw new Error('Message has no downloadable content')
-  const detected = inferMediaTypeFromObject(msgObj)
-  let targetMsg = msgObj
-  if (detected) {
-    const keyMap = {
-      image: 'imageMessage',
-      video: 'videoMessage',
-      gif: 'videoMessage',
-      ptv: 'ptvMessage',
-      audio: 'audioMessage',
-      ptt: 'audioMessage',
-      sticker: 'stickerMessage',
-      document: 'documentMessage'
+  installProtoDecodeHook()
+  const candidates = await collectMediaDownloadCandidates(message, ctx)
+  const downloadOpts = {
+    maxBytes: options?.maxBytes,
+    timeoutMs: options?.timeoutMs,
+    signal: options?.signal
+  }
+  const reuploadFn = typeof ctx?.reuploadRequest === 'function'
+    ? ctx.reuploadRequest
+    : (typeof options?.reuploadRequest === 'function'
+        ? options.reuploadRequest
+        : (typeof ctx?.sock?.updateMediaMessage === 'function'
+            ? (msg) => ctx.sock.updateMediaMessage(msg)
+            : null))
+
+  let lastErr = null
+  let thumbnailFallback = null
+  let foundViewOnce = false
+
+  for (const cand of candidates) {
+    const parsed = unwrapMediaPayload(cand.message)
+    if (parsed.isViewOnce) foundViewOnce = true
+    if (parsed.body?.jpegThumbnail && !thumbnailFallback) {
+      thumbnailFallback = coerceMediaBytes(parsed.body.jpegThumbnail)
     }
-    const key = keyMap[detected]
-    if (key && msgObj[key]) {
-      targetMsg = { [key]: normalizeMediaProtoFields(msgObj[key]) }
+    if (!parsed.type || (!parsed.hasKeys && !parsed.hasPlaintextUrl)) continue
+
+    const targetKey = parsed.type
+    const cleanBody = normalizeMediaProtoFields(parsed.body)
+    const targetMsg = { [targetKey]: cleanBody }
+
+    try {
+      const stream = await zapoDownloadMediaMessage(targetMsg, downloadOpts)
+      if (type === 'stream') return stream
+      const buf = await toBuffer(stream)
+      if (buf.length > 0) return buf
+    } catch (err) {
+      lastErr = err
+      const activeReupload = reuploadFn || (typeof cand.sock?.updateMediaMessage === 'function' ? (m) => cand.sock.updateMediaMessage(m) : null)
+      if (activeReupload && cand.key?.id) {
+        try {
+          const refreshed = await activeReupload({ key: cand.key, message: targetMsg })
+          const refreshedBody = refreshed?.message?.[targetKey]
+          if (refreshedBody) {
+            const retryMsg = { [targetKey]: normalizeMediaProtoFields(refreshedBody) }
+            const stream = await zapoDownloadMediaMessage(retryMsg, downloadOpts)
+            if (type === 'stream') return stream
+            const buf = await toBuffer(stream)
+            if (buf.length > 0) return buf
+          }
+        } catch (retryErr) {
+          lastErr = retryErr
+        }
+      }
     }
   }
 
-  const stream = await zapoDownloadMediaMessage(targetMsg, options)
-  if (type === 'stream') return stream
-  return await toBuffer(stream)
+  if (options?.fallbackToThumbnail && thumbnailFallback?.length) {
+    const buf = Buffer.from(thumbnailFallback)
+    if (type === 'stream') return Readable.from([buf])
+    return buf
+  }
+
+  if (lastErr) throw lastErr
+  if (foundViewOnce) {
+    throw new Error('View-Once media keys were not found (message was not recorded before being stripped/opened).')
+  }
+  throw new Error('Message has no downloadable content')
 }
 
 function isBufferLikeView(val) {
@@ -1778,19 +2246,67 @@ function resolveNewsletterServerId(targetKey) {
   return null
 }
 
+const NEWSLETTER_DISALLOWED_CONTEXT_KEYS = [
+  'quotedMessageId',
+  'quotedMessage',
+  'quotedParticipant',
+  'quotedRemoteJid',
+  'stanzaId',
+  'participant',
+  'remoteJid',
+  'mentionedJids',
+  'mentionedJid',
+  'isSpoiler',
+  'expiration',
+  'expirationSeconds',
+  'ephemeralSettingTimestamp',
+  'disappearingMode',
+  'disappearingModeInitiator',
+  'disappearingModeTrigger',
+  'groupSubject',
+  'parentGroupJid'
+]
+
+function deleteDisallowedNewsletterContextKeys(obj) {
+  for (const key of NEWSLETTER_DISALLOWED_CONTEXT_KEYS) {
+    delete obj[key]
+  }
+}
+
 function stripNewsletterContextInfo(ctx) {
   if (!ctx || typeof ctx !== 'object') return undefined
   const clean = { ...ctx }
-  delete clean.quotedMessageId
-  delete clean.quotedMessage
-  delete clean.quotedParticipant
-  delete clean.quotedRemoteJid
-  delete clean.mentionedJids
-  delete clean.mentionedJid
-  delete clean.isSpoiler
-  delete clean.groupSubject
-  delete clean.parentGroupJid
+  deleteDisallowedNewsletterContextKeys(clean)
+  if (clean.raw && typeof clean.raw === 'object' && !Array.isArray(clean.raw)) {
+    const cleanRaw = { ...clean.raw }
+    deleteDisallowedNewsletterContextKeys(cleanRaw)
+    if (Object.keys(cleanRaw).length > 0) {
+      clean.raw = cleanRaw
+    } else {
+      delete clean.raw
+    }
+  }
   return Object.keys(clean).length > 0 ? clean : undefined
+}
+
+function stripNewsletterMessageContextInfo(msg, seen = new WeakSet()) {
+  if (!msg || typeof msg !== 'object' || Array.isArray(msg) || msg instanceof Uint8Array || Buffer.isBuffer(msg)) {
+    return msg
+  }
+  if (seen.has(msg)) return msg
+  seen.add(msg)
+  const out = {}
+  for (const [key, val] of Object.entries(msg)) {
+    if (key === 'contextInfo') {
+      const cleaned = stripNewsletterContextInfo(val)
+      if (cleaned) out.contextInfo = cleaned
+    } else if (val && typeof val === 'object' && !Array.isArray(val) && !(val instanceof Uint8Array) && !Buffer.isBuffer(val)) {
+      out[key] = stripNewsletterMessageContextInfo(val, seen)
+    } else {
+      out[key] = val
+    }
+  }
+  return out
 }
 
 function mapDisconnectCode(reason, code, isLogout) {
@@ -2548,7 +3064,9 @@ export function makeWASocket(connectionOptions = {}) {
 
     async relayMessage(jid, message, options = {}) {
       const to = normalizeGroupKey(jid)
-      const normalizedMessage = normalizeGroupInviteMessage(unwrapButtonEnvelope(message))
+      const isNewsletter = isNewsletterJid(to)
+      const baseMessage = normalizeGroupInviteMessage(unwrapButtonEnvelope(message))
+      const normalizedMessage = isNewsletter ? stripNewsletterMessageContextInfo(baseMessage) : baseMessage
       const customNodes = sanitizeAdditionalNodesForMessage(to, normalizedMessage, options.additionalNodes)
       const messageId = options.messageId || generateMessageID()
       const sendOpts = {
@@ -2556,7 +3074,7 @@ export function makeWASocket(connectionOptions = {}) {
         ...(options.additionalAttributes ? { additionalAttributes: options.additionalAttributes } : {}),
         ...(customNodes.length ? { customNodes } : {})
       }
-      if (options.ephemeralExpiration !== undefined) {
+      if (!isNewsletter && options.ephemeralExpiration !== undefined) {
         sendOpts.expirationSeconds = Number(options.ephemeralExpiration)
       } else if (isGroupJid(to)) {
         const cachedEphem = Number(groupMetaCache.get(to)?.data?.ephemeralDuration)
@@ -2570,6 +3088,10 @@ export function makeWASocket(connectionOptions = {}) {
       try {
         res = await client.message.send(to, normalizedMessage, sendOpts)
       } catch (err) {
+        if (isNewsletter) {
+          console.warn('[zapo-adapter] newsletter relayMessage failed:', to, err?.message || String(err))
+          throw err
+        }
         if (!isQueryTimeoutError(err)) throw err
         console.warn('[zapo-adapter] relayMessage timeout:', {
           to,
@@ -3039,7 +3561,8 @@ export function makeWASocket(connectionOptions = {}) {
           syntheticMessage = { extendedTextMessage: { text: content.text } }
         } else {
           // Raw Proto.IMessage passthrough
-          zapoContent = normalizeGroupInviteMessage(unwrapButtonEnvelope(content))
+          const baseContent = normalizeGroupInviteMessage(unwrapButtonEnvelope(content))
+          zapoContent = isNewsletter ? stripNewsletterMessageContextInfo(baseContent) : baseContent
           const sanitizedNodes = sanitizeAdditionalNodesForMessage(to, zapoContent, options.additionalNodes)
           if (sanitizedNodes.length) {
             sendOpts.customNodes = sanitizedNodes
@@ -3054,7 +3577,15 @@ export function makeWASocket(connectionOptions = {}) {
         syntheticMessage = { conversation: content }
       }
 
-      const res = await client.message.send(to, zapoContent, sendOpts)
+      let res
+      try {
+        res = await client.message.send(to, zapoContent, sendOpts)
+      } catch (err) {
+        if (isNewsletter) {
+          console.warn('[zapo-adapter] newsletter sendMessage failed:', to, err?.message || String(err))
+        }
+        throw err
+      }
       const msgId = res?.id || options.messageId || generateMessageID()
       return {
         key: {
@@ -3588,6 +4119,15 @@ export function makeWASocket(connectionOptions = {}) {
       }).catch(() => {})
     },
 
+    async downloadMediaMessage(msg, type = 'buffer', options = {}) {
+      return await downloadMediaMessage(msg, type, options, {
+        zapoStore,
+        sessionId,
+        sock,
+        reuploadRequest: (target) => sock.updateMediaMessage(target)
+      })
+    },
+
     async updateMediaMessage(msg) {
       const target = msg?.key && msg?.message ? msg : null
       if (!target) return msg
@@ -3641,6 +4181,23 @@ export function makeWASocket(connectionOptions = {}) {
   }
 
   syncIdentityFromClient()
+
+  const socketVaultEntry = { zapoStore, sessionId, sock }
+  _mediaVault.sockets.add(socketVaultEntry)
+  ev.on('messages.upsert', (payload) => {
+    for (const msg of payload?.messages || []) {
+      if (msg?.message) {
+        recordMediaInVault(msg.key?.id, msg.key, msg.message, msg.messageTimestamp)
+      }
+    }
+  })
+  ev.on('messages.update', (updates) => {
+    for (const item of updates || []) {
+      if (item?.key?.id && item?.update?.message) {
+        recordMediaInVault(item.key.id, item.key, item.update.message)
+      }
+    }
+  })
 
   // --- Wire zapo-js events -> Baileys events ---
 
@@ -3720,9 +4277,24 @@ export function makeWASocket(connectionOptions = {}) {
         pushName: event.pushName || (k.fromMe ? sock.user?.name : undefined) || undefined,
         ...(k.participant ? { participant: k.participant } : {})
       }
+      if (event.message) {
+        const saved = recordMediaInVault(k.id, k, event.message, event.timestampSeconds)
+        if (saved?.isViewOnce) {
+          persistMediaToZapoStore(zapoStore, sessionId, k, event.message, event.timestampSeconds).catch(() => {})
+        }
+      }
       const webMsg = proto?.WebMessageInfo?.fromObject
         ? proto.WebMessageInfo.fromObject(webMsgObj)
         : webMsgObj
+      if (event.message && webMsg?.message) {
+        try {
+          Object.defineProperty(webMsg.message, '__zapoRaw', {
+            value: event.message.__zapoRaw || event.message,
+            enumerable: false,
+            configurable: true
+          })
+        } catch {}
+      }
       if (isNewsletterMsg && webMsg?.key) {
         webMsg.key.isNewsletter = true
         if (serverId !== undefined && Number.isFinite(Number(serverId))) {
