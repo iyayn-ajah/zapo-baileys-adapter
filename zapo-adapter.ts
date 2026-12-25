@@ -2342,7 +2342,7 @@ export const FETCH_NEWSLETTER_ARGO_WIRE: any = argoRec([
         argoField('pinned_messages', argoNull({
           type: 'ARRAY',
           of: argoRec([
-            argoField('message_id', argoNull(argoStr())),
+            argoField('message_id', argoNull(argoStr('ID'))),
             argoField('expiry_ts', argoNull(argoStr()))
           ])
         }), true)
