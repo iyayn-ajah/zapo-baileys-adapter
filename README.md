@@ -692,12 +692,3 @@ The underlying `WaClient` instance is exposed on every socket as `sock.zapo` (al
 
 ---
 
-## Local Workbench
-
-This repository includes an optional local workbench (`server.js` + `public/index.html`). `express` is listed under `devDependencies` so downstream bots do not install it:
-
-```bash
-npm run dev
-```
-
-Open `http://localhost:3000`.
