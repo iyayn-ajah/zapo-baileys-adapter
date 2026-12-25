@@ -174,6 +174,35 @@ export interface WASocket {
   signalRepository: any
   requestPairingCode(phoneNumber: string, customPairingCode?: string): Promise<string>
   requestPairingCode(phoneNumber: string, shouldShowPushNotification?: boolean, customCode?: string): Promise<string>
+  newsletter?: any
+  newsletterMetadata(type: 'jid' | 'invite' | string, key?: string, role?: string): Promise<any>
+  newsletterCreate(name: string, description?: string, picture?: any): Promise<any>
+  newsletterUpdateName(jid: string, name: string): Promise<any>
+  newsletterUpdateDescription(jid: string, description: string): Promise<any>
+  newsletterUpdatePicture(jid: string, content: any): Promise<any>
+  newsletterRemovePicture(jid: string): Promise<any>
+  newsletterReactionMode(jid: string, mode: string): Promise<any>
+  newsletterReactMessage(jid: string, serverId: number | string, reaction?: string | null): Promise<any>
+  newsletterFollow(jid: string): Promise<any>
+  newsletterUnfollow(jid: string): Promise<any>
+  newsletterMute(jid: string, type?: 'admin' | 'follower'): Promise<any>
+  newsletterUnmute(jid: string, type?: 'admin' | 'follower'): Promise<any>
+  newsletterAction(jid: string, action: 'follow' | 'unfollow' | 'mute' | 'unmute'): Promise<any>
+  newsletterDelete(jid: string): Promise<any>
+  newsletterSubscribers(jid: string): Promise<{ subscribers: number }>
+  newsletterAdminCount(jid: string): Promise<any>
+  newsletterChangeOwner(jid: string, userJid: string): Promise<any>
+  newsletterDemote(jid: string, userJid: string): Promise<any>
+  newsletterSubscribed(): Promise<any[]>
+  newsletterFetchAllParticipating(): Promise<Record<string, any>>
+  newsletterSubscribeUpdates(jid: string): Promise<{ durationSeconds: number }>
+  subscribeNewsletterUpdates(jid: string): Promise<{ durationSeconds: number }>
+  newsletterFetchMessages(typeOrJid: string, keyOrCount?: any, countOrSince?: any, after?: any): Promise<any>
+  newsletterFetchUpdates(jid: string, count?: number, options?: any): Promise<any>
+  newsletterSearch(searchText: string, options?: any): Promise<any>
+  newsletterUploadMedia(input: { type: string; media: any; mimetype?: string }): Promise<any>
+  newsletterVotePoll(jid: string, serverId: number | string, votes: any, contentType?: any): Promise<any>
+  newsletterSendViewReceipt(jid: string, serverIds: number | string | Array<number | string>): Promise<any>
   [key: string]: any
 }
 
