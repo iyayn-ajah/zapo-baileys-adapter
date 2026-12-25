@@ -1,7 +1,8 @@
 # zapo-adapter
 
 A drop-in **Baileys-compatible** `WASocket` adapter and lossless persistent JSON store built on top of [`zapo-js`](https://www.npmjs.com/package/zapo-js).
-Repository: [`github:iyayn-ajah/zapo-baileys-adapter`](https://github.com/iyayn-ajah/zapo-baileys-adapter)
+NPM package: [`https://www.npmjs.com/package/zapo-baileys`](https://www.npmjs.com/package/zapo-baileys)
+GitHub repository: [`github:iyayn-ajah/zapo-baileys-adapter`](https://github.com/iyayn-ajah/zapo-baileys-adapter)
 
 ## Table of Contents
 
@@ -48,11 +49,20 @@ Repository: [`github:iyayn-ajah/zapo-baileys-adapter`](https://github.com/iyayn-
 
 Choose any alias in your project's `package.json`:
 
+### As a replacement for `zapo-baileys`
+```json
+{
+  "dependencies": {
+    "baileys": "npm:zapo-baileys"
+  }
+}
+```
+
 ### As a replacement for `baileys`
 ```json
 {
   "dependencies": {
-    "baileys": "github:iyayn-ajah/zapo-baileys-adapter"
+    "baileys": "npm:zapo-baileys"
   }
 }
 ```
@@ -61,7 +71,7 @@ Choose any alias in your project's `package.json`:
 ```json
 {
   "dependencies": {
-    "@whiskeysockets/baileys": "github:iyayn-ajah/zapo-baileys-adapter"
+    "@whiskeysockets/baileys": "npm:zapo-baileys"
   }
 }
 ```
@@ -70,7 +80,7 @@ Choose any alias in your project's `package.json`:
 ```json
 {
   "dependencies": {
-    "zapo-js": "github:iyayn-ajah/zapo-baileys-adapter"
+    "zapo-js": "npm:zapo-baileys"
   }
 }
 ```
@@ -95,7 +105,7 @@ import makeWASocket, {
   Browsers,
   isJidGroup,
   jidNormalizedUser
-} from 'baileys'
+} from 'zapo-baileys'
 
 async function startBot() {
   const { state, saveCreds } = await useMultiFileAuthState('./sessions')
@@ -145,7 +155,7 @@ startBot()
 
 ### CommonJS (Node.js 22 / 24+)
 ```js
-const { makeWASocket, useMultiFileAuthState, DisconnectReason } = require('baileys')
+const { makeWASocket, useMultiFileAuthState, DisconnectReason } = require('zapo-baileys')
 ```
 
 ### TypeScript (Node.js 24 native strip-types)
