@@ -57,6 +57,7 @@ export const S_WHATSAPP_NET: 's.whatsapp.net'
 export const DEFAULT_ORIGIN: 'https://web.whatsapp.com'
 export const STORIES_JID: 'status@broadcast'
 export const META_AI_JID: '13135550002@c.us'
+export const FETCH_NEWSLETTER_ARGO_WIRE: any
 
 export const proto: any
 export const WAProto: any
