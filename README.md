@@ -49,7 +49,6 @@ GitHub repository: [`github:iyayn-ajah/zapo-baileys-adapter`](https://github.com
 
 Choose any alias in your project's `package.json`:
 
-### As a replacement for `zapo-baileys`
 ```json
 {
   "dependencies": {
