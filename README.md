@@ -53,7 +53,7 @@ Choose any alias in your project's `package.json`:
 ```json
 {
   "dependencies": {
-    "zapo-baileys": "npm:zapo-baileys"
+    "zapo-baileys": "latest"
   }
 }
 ```
