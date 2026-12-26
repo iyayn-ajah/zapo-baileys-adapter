@@ -1,4 +1,4 @@
-# zapo-adapter
+# zapo-baileys
 
 A drop-in **Baileys-compatible** `WASocket` adapter and lossless persistent JSON store built on top of [`zapo-js`](https://www.npmjs.com/package/zapo-js).
 NPM package: [`npm:zapo-baileys`](https://www.npmjs.com/package/zapo-baileys)
