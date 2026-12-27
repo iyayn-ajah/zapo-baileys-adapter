@@ -11,7 +11,7 @@ import {
   ensureSqliteMigrations
 } from './zapo-store.js'
 
-export {
+import {
   WaClient,
   WA_DISCONNECT_REASONS,
   WA_VERSION,
@@ -41,6 +41,37 @@ export {
   registerMexArgoWireType,
   listMexArgoWireTypeNames
 } from 'zapo-js-core'
+
+export {
+  WaClient,
+  WA_DISCONNECT_REASONS,
+  WA_VERSION,
+  WA_BROWSERS,
+  fetchLatestWaWebVersion,
+  WaMediaCrypto,
+  unwrapMessage,
+  toUserJid,
+  splitJid,
+  parseJidFull,
+  normalizeRecipientJid,
+  createNoopLogger,
+  ConsoleLogger,
+  PinoLogger,
+  createPinoLogger,
+  createStore,
+  defineWaClientPlugin,
+  isGroupJid,
+  isBroadcastJid,
+  isStatusBroadcastJid,
+  isUserJid,
+  isNewsletterJid,
+  isLidJid,
+  isBotJid,
+  isHostedDeviceJid,
+  buildDeviceJid,
+  registerMexArgoWireType,
+  listMexArgoWireTypeNames
+}
 
 export {
   createZapoStore,
@@ -214,4 +245,94 @@ export interface WASocket {
 }
 
 export function makeWASocket(connectionOptions?: Record<string, any>): WASocket
+export namespace makeWASocket {
+  export {
+    makeWASocket,
+    S_WHATSAPP_NET,
+    DEFAULT_ORIGIN,
+    STORIES_JID,
+    META_AI_JID,
+    FETCH_NEWSLETTER_ARGO_WIRE,
+    proto,
+    WAProto,
+    WAMessageStubType,
+    MessageType,
+    Mimetype,
+    DisconnectReason,
+    Browsers,
+    BufferJSON,
+    delay,
+    generateMessageID,
+    generateMessageIDV2,
+    jidDecode,
+    jidEncode,
+    jidNormalizedUser,
+    areJidsSameUser,
+    isJidGroup,
+    isJidBroadcast,
+    isJidStatusBroadcast,
+    isJidUser,
+    isJidNewsletter,
+    isLidUser,
+    isJidBot,
+    isHostedJid,
+    getDevice,
+    getContentType,
+    normalizeMessageContent,
+    extractMessageContent,
+    toBuffer,
+    encryptedStream,
+    downloadContentFromMessage,
+    downloadMediaMessage,
+    prepareWAMessageMedia,
+    generateWAMessageContent,
+    generateForwardMessageContent,
+    generateWAMessageFromContent,
+    generateWAMessage,
+    makeCacheableSignalKeyStore,
+    fetchLatestBaileysVersion,
+    initAuthCreds,
+    useMultiFileAuthState,
+    useSqliteAuthState,
+    makeInMemoryStore,
+    getAggregateVotesInPollMessage,
+    createZapoStore,
+    createZapoFileBackend,
+    createZapoSqliteStore,
+    createZapoSqliteBackend,
+    createSqliteStore,
+    openSqliteConnection,
+    ensureSqliteMigrations
+  }
+  export {
+    WaClient,
+    WA_DISCONNECT_REASONS,
+    WA_VERSION,
+    WA_BROWSERS,
+    fetchLatestWaWebVersion,
+    WaMediaCrypto,
+    unwrapMessage,
+    toUserJid,
+    splitJid,
+    parseJidFull,
+    normalizeRecipientJid,
+    createNoopLogger,
+    ConsoleLogger,
+    PinoLogger,
+    createPinoLogger,
+    createStore,
+    defineWaClientPlugin,
+    isGroupJid,
+    isBroadcastJid,
+    isStatusBroadcastJid,
+    isUserJid,
+    isNewsletterJid,
+    isLidJid,
+    isBotJid,
+    isHostedDeviceJid,
+    buildDeviceJid,
+    registerMexArgoWireType,
+    listMexArgoWireTypeNames
+  }
+}
 export default makeWASocket
