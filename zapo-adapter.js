@@ -4442,16 +4442,23 @@ export function makeWASocket(connectionOptions = {}) {
     },
 
     async profilePictureUrl(jid, type = 'image') {
-      if (isNewsletterJid(String(jid || ''))) {
+      const targetJid = String(jid || '')
+      if (isNewsletterJid(targetJid)) {
         try {
-          const meta = await fetchNewsletterMetadataWithFallback(normalizeNewsletterJid(jid), 'JID')
+          const meta = await fetchNewsletterMetadataWithFallback(normalizeNewsletterJid(targetJid), 'JID', {
+            fetchFullImage: type === 'image'
+          })
           const pic = type === 'image' ? (meta?.picture || meta?.preview) : (meta?.preview || meta?.picture)
-          if (pic?.directPath) {
-            return pic.directPath.startsWith('http')
-              ? pic.directPath
-              : `https://mmg.whatsapp.net${pic.directPath}`
+          const rawUrl = pic?.url || pic?.directPath
+          if (rawUrl) {
+            return rawUrl.startsWith('http')
+              ? rawUrl
+              : `https://mmg.whatsapp.net${rawUrl}`
           }
-        } catch {}
+        } catch (err) {
+          console.warn('[zapo-adapter] newsletter profilePictureUrl failed:', err?.message || err)
+        }
+        return null
       }
       const picType = type === 'image' ? 'image' : 'preview'
       const res = await client.profile.getProfilePicture(jid, picType)
