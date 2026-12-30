@@ -3132,6 +3132,7 @@ export function makeWASocket(connectionOptions = {}) {
   }
   const queryTimeoutFallback = 30000
   const defaultQueryTimeoutMs = positiveTimeout(connectionOptions.defaultQueryTimeoutMs, queryTimeoutFallback)
+  let lastSignalKeyFetchError = null
   const createTimeoutDiagnosticLogger = (bindings = {}) => {
     const noop = () => {}
     return {
@@ -3140,15 +3141,24 @@ export function makeWASocket(connectionOptions = {}) {
       debug: noop,
       info: noop,
       warn: (msg, meta) => {
+        const text = String(msg || '')
+        const isSignalKeyWarn =
+          text === 'signal batch key fetch failed' ||
+          text === 'signal key bundle missing' ||
+          /signal.*(key|session)|direct fanout/i.test(text)
+        if (isSignalKeyWarn && meta?.message) {
+          lastSignalKeyFetchError = { message: String(meta.message), at: Date.now() }
+        }
         if (
-          msg === 'query node timeout' ||
-          (msg === 'query failed' && /query timeout/i.test(String(meta?.message || '')))
+          text === 'query node timeout' ||
+          (text === 'query failed' && /query timeout/i.test(String(meta?.message || ''))) ||
+          isSignalKeyWarn
         ) {
           let detail = ''
           try {
             detail = ' ' + JSON.stringify({ ...bindings, ...(meta && typeof meta === 'object' ? meta : {}) })
           } catch {}
-          console.warn(`[zapo-adapter] ${msg}${detail}`)
+          console.warn(`[zapo-adapter] ${text}${detail}`)
         }
       },
       error: noop,
@@ -3387,6 +3397,84 @@ export function makeWASocket(connectionOptions = {}) {
     sock._pnToLid[cleanPn] = cleanLid
   }
 
+  function isDirectFanoutMissingSessionError(err) {
+    return /direct fanout missing signal sessions/i.test(String(err?.message || err || ''))
+  }
+
+  function enrichDirectFanoutError(err) {
+    if (!isDirectFanoutMissingSessionError(err)) return err
+    if (lastSignalKeyFetchError && (Date.now() - lastSignalKeyFetchError.at) < 15000) {
+      const wrapped = new Error(`${err?.message || String(err)} (cause: ${lastSignalKeyFetchError.message})`, { cause: err })
+      return wrapped
+    }
+    return err
+  }
+
+  async function resolveKnownLidForPn(pnJid) {
+    const cleanPn = jidNormalizedUser(String(pnJid || ''))
+    if (!cleanPn.endsWith('@s.whatsapp.net')) return null
+    const pDigits = cleanPn.split('@')[0]
+    const cachedDigits = lidMappingCache.get(`pn:${pDigits}`)
+    if (cachedDigits) return `${cachedDigits}@lid`
+    const mapLid = sock?._pnToLid?.[cleanPn]
+    if (mapLid && String(mapLid).endsWith('@lid')) {
+      rememberLidPair(mapLid, cleanPn)
+      return jidNormalizedUser(String(mapLid))
+    }
+    try {
+      const contacts = zapoStore?.store?.session?.(sessionId)?.contacts
+      if (contacts) {
+        const byPhone = typeof contacts.getByPhoneNumber === 'function'
+          ? await contacts.getByPhoneNumber(cleanPn)
+          : null
+        const row = byPhone || (typeof contacts.getByJid === 'function' ? await contacts.getByJid(cleanPn) : null)
+        const rawLid = row?.lid || (row?.jid && String(row.jid).endsWith('@lid') ? row.jid : null)
+        if (rawLid) {
+          const cleanLid = jidNormalizedUser(String(rawLid))
+          if (cleanLid.endsWith('@lid')) {
+            rememberLidPair(cleanLid, cleanPn)
+            return cleanLid
+          }
+        }
+      }
+    } catch {}
+    return null
+  }
+
+  async function sendDirectWithLidFallback(to, payload, sendOpts) {
+    const isPnUser = isUserJid(to)
+    const knownLid = isPnUser ? await resolveKnownLidForPn(to) : null
+    const primaryTarget = knownLid || to
+    try {
+      return await client.message.send(primaryTarget, payload, sendOpts)
+    } catch (err) {
+      if (!isDirectFanoutMissingSessionError(err)) throw err
+      if (primaryTarget !== to) {
+        try {
+          return await client.message.send(to, payload, sendOpts)
+        } catch (fallbackErr) {
+          throw enrichDirectFanoutError(fallbackErr)
+        }
+      }
+      if (isPnUser && typeof client.profile?.getLidsByPhoneNumbers === 'function') {
+        try {
+          const cleanPn = jidNormalizedUser(to)
+          const pDigits = cleanPn.split('@')[0]
+          const results = await client.profile.getLidsByPhoneNumbers([pDigits])
+          const match = (results || []).find(r => r?.lidJid && String(r.lidJid).endsWith('@lid'))
+          if (match?.lidJid) {
+            const fetchedLid = jidNormalizedUser(String(match.lidJid))
+            rememberLidPair(fetchedLid, cleanPn)
+            return await client.message.send(fetchedLid, payload, sendOpts)
+          }
+        } catch (fallbackErr) {
+          throw enrichDirectFanoutError(fallbackErr)
+        }
+      }
+      throw enrichDirectFanoutError(err)
+    }
+  }
+
   const authCreds = connectionOptions.auth?.creds || { registered: false, me: undefined }
 
   function syncIdentityFromClient() {
@@ -3590,7 +3678,7 @@ export function makeWASocket(connectionOptions = {}) {
       }
       let res
       try {
-        res = await client.message.send(to, normalizedMessage, sendOpts)
+        res = await sendDirectWithLidFallback(to, normalizedMessage, sendOpts)
       } catch (err) {
         if (isNewsletter) {
           console.warn('[zapo-adapter] newsletter relayMessage failed:', to, err?.message || String(err))
@@ -3604,7 +3692,7 @@ export function makeWASocket(connectionOptions = {}) {
           message: err?.message || String(err)
         })
         await delay(500)
-        res = await client.message.send(to, normalizedMessage, {
+        res = await sendDirectWithLidFallback(to, normalizedMessage, {
           ...sendOpts,
           disableGroupEphemeralAutoInject: true,
           disableDirectEphemeralAutoInject: true
@@ -4083,7 +4171,7 @@ export function makeWASocket(connectionOptions = {}) {
 
       let res
       try {
-        res = await client.message.send(to, zapoContent, sendOpts)
+        res = await sendDirectWithLidFallback(to, zapoContent, sendOpts)
       } catch (err) {
         if (isNewsletter) {
           console.warn('[zapo-adapter] newsletter sendMessage failed:', to, err?.message || String(err))
