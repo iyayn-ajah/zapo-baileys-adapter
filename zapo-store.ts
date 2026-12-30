@@ -14,6 +14,7 @@ import {
   WaThreadMemoryStore,
   WaMessageMemoryStore
 } from 'zapo-js-core/store'
+import { proto } from 'zapo-js-core'
 import {
   createSqliteStore,
   openSqliteConnection,
@@ -59,6 +60,155 @@ const DEFAULT_CACHE_LAYER = Object.freeze({
 const LID_TABLE_NAME = 'zapo_lid_mappings'
 const DEFAULT_SQLITE_FILENAME = 'zapo-store.sqlite'
 const SQLITE_EXT_RE = /\.(sqlite3?|db)$/i
+
+const DEFAULT_SQLITE_PRAGMAS = Object.freeze({
+  auto_vacuum: 'INCREMENTAL',
+  wal_autocheckpoint: 250
+})
+
+const DEFAULT_MESSAGE_RETENTION = Object.freeze({
+  maxMessages: 2000,
+  maxMessagesPerThread: 500,
+  maxAgeMs: 7 * 24 * 60 * 60 * 1000,
+  pruneEveryWrites: 100,
+  pruneIntervalMs: 30 * 60 * 1000,
+  stripQuotedMessage: true,
+  skipHistorySyncPayload: true,
+  minSanitizeBytes: 512,
+  incrementalVacuumPages: 250,
+  walCheckpointOnPrune: 'PASSIVE',
+  walCheckpointOnClose: true
+})
+
+const CHECKPOINT_MODES = new Set(['PASSIVE', 'FULL', 'RESTART', 'TRUNCATE'])
+const MESSAGE_WRAPPER_KEYS = [
+  'ephemeralMessage',
+  'viewOnceMessage',
+  'viewOnceMessageV2',
+  'viewOnceMessageV2Extension',
+  'documentWithCaptionMessage',
+  'editedMessage',
+  'groupMentionedMessage',
+  'botInvokeMessage',
+  'lottieStickerMessage',
+  'associatedChildMessage',
+  'eventCoverImage',
+  'viewOnceMessageFutureProof'
+]
+
+function normalizePositiveInt(val: any, fallback: number): number {
+  if (val === undefined || val === null) return fallback
+  const n = Number(val)
+  if (!Number.isFinite(n) || n <= 0) return 0
+  return Math.floor(n)
+}
+
+function resolveMessageRetention(messagesOption: any) {
+  if (messagesOption === false || messagesOption === 'none') {
+    return { enabled: false, mode: 'none', maxMessages: 0, maxMessagesPerThread: 0, maxAgeMs: 0, pruneEveryWrites: 0, pruneIntervalMs: 0, stripQuotedMessage: false, skipHistorySyncPayload: false, minSanitizeBytes: 0, incrementalVacuumPages: 0, walCheckpointOnPrune: false as any, walCheckpointOnClose: true }
+  }
+  if (messagesOption === 'memory') {
+    return { enabled: false, mode: 'memory', maxMessages: DEFAULT_MESSAGE_RETENTION.maxMessages, maxMessagesPerThread: 0, maxAgeMs: 0, pruneEveryWrites: 0, pruneIntervalMs: 0, stripQuotedMessage: false, skipHistorySyncPayload: false, minSanitizeBytes: 0, incrementalVacuumPages: 0, walCheckpointOnPrune: false as any, walCheckpointOnClose: true }
+  }
+  const cfg = messagesOption && typeof messagesOption === 'object' ? messagesOption : {}
+  return {
+    enabled: true,
+    mode: 'sqlite',
+    maxMessages: cfg.maxMessages === Infinity ? 0 : normalizePositiveInt(cfg.maxMessages, DEFAULT_MESSAGE_RETENTION.maxMessages),
+    maxMessagesPerThread: cfg.maxMessagesPerThread === Infinity ? 0 : normalizePositiveInt(cfg.maxMessagesPerThread, DEFAULT_MESSAGE_RETENTION.maxMessagesPerThread),
+    maxAgeMs: cfg.maxAgeMs === Infinity ? 0 : normalizePositiveInt(cfg.maxAgeMs, DEFAULT_MESSAGE_RETENTION.maxAgeMs),
+    pruneEveryWrites: normalizePositiveInt(cfg.pruneEveryWrites, DEFAULT_MESSAGE_RETENTION.pruneEveryWrites),
+    pruneIntervalMs: normalizePositiveInt(cfg.pruneIntervalMs, DEFAULT_MESSAGE_RETENTION.pruneIntervalMs),
+    stripQuotedMessage: cfg.stripQuotedMessage ?? DEFAULT_MESSAGE_RETENTION.stripQuotedMessage,
+    skipHistorySyncPayload: cfg.skipHistorySyncPayload ?? DEFAULT_MESSAGE_RETENTION.skipHistorySyncPayload,
+    minSanitizeBytes: cfg.minSanitizeBytes !== undefined ? normalizePositiveInt(cfg.minSanitizeBytes, 0) : DEFAULT_MESSAGE_RETENTION.minSanitizeBytes,
+    incrementalVacuumPages: normalizePositiveInt(cfg.incrementalVacuumPages, DEFAULT_MESSAGE_RETENTION.incrementalVacuumPages),
+    walCheckpointOnPrune: cfg.walCheckpointOnPrune ?? DEFAULT_MESSAGE_RETENTION.walCheckpointOnPrune,
+    walCheckpointOnClose: cfg.walCheckpointOnClose ?? DEFAULT_MESSAGE_RETENTION.walCheckpointOnClose
+  }
+}
+
+function resolveMergedPragmas(opts: Record<string, any> = {}): Record<string, string | number> {
+  return {
+    ...DEFAULT_SQLITE_PRAGMAS,
+    ...(opts.autoVacuum !== undefined ? { auto_vacuum: opts.autoVacuum } : {}),
+    ...(opts.walAutocheckpoint !== undefined ? { wal_autocheckpoint: opts.walAutocheckpoint } : {}),
+    ...(opts.pragmas && typeof opts.pragmas === 'object' ? opts.pragmas : {})
+  }
+}
+
+function stripQuotedFromMessageObject(msg: any, depth = 0): boolean {
+  if (!msg || typeof msg !== 'object' || depth > 5) return false
+  let mutated = false
+  for (const [key, val] of Object.entries(msg) as Array<[string, any]>) {
+    if (!val || typeof val !== 'object' || Array.isArray(val) || ArrayBuffer.isView(val)) continue
+    if (key === 'contextInfo') {
+      if (val.quotedMessage !== undefined && val.quotedMessage !== null) {
+        delete val.quotedMessage
+        mutated = true
+      }
+      continue
+    }
+    if (val.contextInfo && typeof val.contextInfo === 'object' && val.contextInfo.quotedMessage !== undefined && val.contextInfo.quotedMessage !== null) {
+      delete val.contextInfo.quotedMessage
+      mutated = true
+    }
+    if (MESSAGE_WRAPPER_KEYS.includes(key) && val.message && typeof val.message === 'object') {
+      if (stripQuotedFromMessageObject(val.message, depth + 1)) mutated = true
+    }
+  }
+  return mutated
+}
+
+function sanitizeMessageRecordForStorage(record: any, retention: any): any {
+  if (!record || !record.messageBytes) return record
+  if (!retention.stripQuotedMessage && !retention.skipHistorySyncPayload) return record
+  const rawBytes = record.messageBytes
+  const bytes = Buffer.isBuffer(rawBytes)
+    ? new Uint8Array(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength)
+    : (rawBytes instanceof Uint8Array ? rawBytes : null)
+  const minBytes = retention.minSanitizeBytes > 0 ? retention.minSanitizeBytes : 16
+  if (!bytes || bytes.length < minBytes) return record
+  if (typeof (proto as any)?.Message?.decode !== 'function' || typeof (proto as any)?.Message?.encode !== 'function') return record
+
+  try {
+    const decoded: any = (proto as any).Message.decode(bytes)
+    if (!decoded || typeof decoded !== 'object') return record
+    let mutated = false
+
+    if (retention.skipHistorySyncPayload) {
+      const hsn = decoded.protocolMessage?.historySyncNotification
+      if (hsn?.initialHistBootstrapInlinePayload && hsn.initialHistBootstrapInlinePayload.length > 0) {
+        const nonMetaKeys = Object.keys(decoded).filter(k => k !== 'protocolMessage' && k !== 'messageContextInfo' && decoded[k] != null)
+        if (nonMetaKeys.length === 0) {
+          return null
+        }
+        delete hsn.initialHistBootstrapInlinePayload
+        mutated = true
+      }
+    }
+
+    if (retention.stripQuotedMessage) {
+      if (stripQuotedFromMessageObject(decoded)) {
+        mutated = true
+      }
+    }
+
+    if (!mutated) return record
+    const reencoded = (proto as any).Message.encode(decoded).finish()
+    return {
+      ...record,
+      messageBytes: reencoded instanceof Uint8Array ? reencoded : new Uint8Array(reencoded)
+    }
+  } catch {
+    return record
+  }
+}
+
+function resolveSafeTableName(name: any, fallback: string): string {
+  const candidate = String(name || fallback || '').trim()
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(candidate) ? candidate : fallback
+}
 
 function encodeValue(val: any): any {
   if (val === null || val === undefined) return val
@@ -439,10 +589,13 @@ export function createZapoFileBackend(sessionDir = './sessions') {
 export function createZapoSqliteBackend(dbPathOrOptions: any = './sessions/zapo-store.sqlite', extraOptions: Record<string, any> = {}) {
   const { opts, dbPath, sessionDir } = resolveSqlitePaths(dbPathOrOptions, extraOptions)
   const useExternalConnection = Boolean(opts.connection)
+  const mergedPragmas = resolveMergedPragmas(opts)
+  const messageRetention = resolveMessageRetention(opts.messages)
+  const messagesTableName = resolveSafeTableName(opts.tableNames?.mailbox_messages, 'mailbox_messages')
   const rawConfig: any = {
     ...(useExternalConnection ? { connection: opts.connection } : { path: dbPath }),
     ...(opts.driver ? { driver: opts.driver } : {}),
-    ...(opts.pragmas ? { pragmas: opts.pragmas } : {}),
+    pragmas: mergedPragmas,
     ...(opts.tableNames ? { tableNames: opts.tableNames } : {}),
     ...(opts.batchSizes ? { batchSizes: opts.batchSizes } : {}),
     ...(opts.cacheTtlMs ? { cacheTtlMs: opts.cacheTtlMs } : {}),
@@ -461,6 +614,9 @@ export function createZapoSqliteBackend(dbPathOrOptions: any = './sessions/zapo-
   let closed = false
   let lidFlushTimer: ReturnType<typeof setTimeout> | null = null
   let lidFlushing = false
+  let pruneTimer: ReturnType<typeof setInterval> | null = null
+  let pruning = false
+  let writesSincePrune = 0
 
   const openMetaConnection = async (sessionId: string = opts.sessionId || 'default') => {
     if (closed) throw new Error('zapo sqlite store is closed')
@@ -476,10 +632,27 @@ export function createZapoSqliteBackend(dbPathOrOptions: any = './sessions/zapo-
         sessionId,
         path: dbPath,
         driver: opts.driver,
-        pragmas: opts.pragmas,
+        pragmas: mergedPragmas,
         tableNames: opts.tableNames,
         slowOperationThresholdMs: opts.slowOperationThresholdMs
       }, opts.logger).then((conn) => {
+        const desiredAv = String(mergedPragmas.auto_vacuum ?? '').trim().toUpperCase()
+        const avMode = desiredAv === 'INCREMENTAL' || desiredAv === '2'
+          ? 'INCREMENTAL'
+          : (desiredAv === 'FULL' || desiredAv === '1' ? 'FULL' : null)
+        if (avMode) {
+          try {
+            const currentAv = Number((conn.get('PRAGMA auto_vacuum') as any)?.auto_vacuum ?? 0)
+            const expectedAv = avMode === 'INCREMENTAL' ? 2 : 1
+            if (currentAv !== expectedAv) {
+              const tables = Number((conn.get("SELECT COUNT(*) AS total FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'") as any)?.total ?? 0)
+              if (tables === 0) {
+                conn.exec(`PRAGMA auto_vacuum = ${avMode}`)
+                conn.exec('VACUUM')
+              }
+            }
+          } catch {}
+        }
         conn.exec(`CREATE TABLE IF NOT EXISTS ${LID_TABLE_NAME} (lid TEXT PRIMARY KEY, pn TEXT NOT NULL, updated_at INTEGER NOT NULL)`)
         metaConn = conn
         return conn
@@ -565,6 +738,49 @@ export function createZapoSqliteBackend(dbPathOrOptions: any = './sessions/zapo-
 
   const loadLidMappings = async () => {
     const db = await openMetaConnection()
+    const contactsTableName = resolveSafeTableName(opts.tableNames?.mailbox_contacts, 'mailbox_contacts')
+    const hasContacts = db.get(
+      `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ?`,
+      [contactsTableName]
+    )
+    if (hasContacts) {
+      try {
+        const contactRows = db.all(
+          `SELECT jid, lid, phone_number FROM ${contactsTableName} WHERE (lid IS NOT NULL AND lid != '') OR (phone_number IS NOT NULL AND phone_number != '') ORDER BY last_updated_ms ASC`
+        ) as Array<{ jid?: string; lid?: string; phone_number?: string }>
+        const normBareLid = (raw: any) => {
+          const s = String(raw || '').trim()
+          if (!s) return ''
+          const [u, srv] = s.split('@')
+          const user = u.replace(/:\d+$/, '')
+          if (!user) return ''
+          return srv === 'lid' ? `${user}@lid` : ''
+        }
+        const normBarePn = (raw: any) => {
+          const s = String(raw || '').trim()
+          if (!s) return ''
+          if (!s.includes('@')) {
+            const digits = s.replace(/\D/g, '')
+            return digits ? `${digits}@s.whatsapp.net` : ''
+          }
+          const [u, srv] = s.split('@')
+          const user = u.replace(/:\d+$/, '')
+          if (!user) return ''
+          return srv === 's.whatsapp.net' ? `${user}@s.whatsapp.net` : ''
+        }
+        for (const row of contactRows) {
+          const lidFromJid = normBareLid(row?.jid)
+          const lidFromCol = normBareLid(row?.lid)
+          const pnFromCol = normBarePn(row?.phone_number)
+          const pnFromJid = normBarePn(row?.jid)
+          const cleanLid = lidFromJid || lidFromCol
+          const cleanPn = pnFromCol || pnFromJid
+          if (cleanLid && cleanPn && !pendingLidWrites.has(cleanLid)) {
+            lidMappings[cleanLid] = cleanPn
+          }
+        }
+      } catch {}
+    }
     const rows = db.all(`SELECT lid, pn FROM ${LID_TABLE_NAME}`) as Array<{ lid?: string; pn?: string }>
     for (const row of rows) {
       if (row?.lid && row?.pn && !pendingLidWrites.has(row.lid)) {
@@ -572,6 +788,182 @@ export function createZapoSqliteBackend(dbPathOrOptions: any = './sessions/zapo-
       }
     }
     return lidMappings
+  }
+
+  const runCheckpoint = async (mode = 'TRUNCATE') => {
+    if (closed) return null
+    const upper = String(mode || 'TRUNCATE').trim().toUpperCase()
+    const safeMode = CHECKPOINT_MODES.has(upper) ? upper : 'TRUNCATE'
+    const db = await openMetaConnection()
+    try {
+      return db.get(`PRAGMA wal_checkpoint(${safeMode})`)
+    } catch {
+      return null
+    }
+  }
+
+  const pruneMessages = async (overrides: Record<string, any> = {}) => {
+    if (closed || pruning) return { deleted: 0, autoVacuum: 0, vacuumed: false }
+    const maxMessages = overrides.maxMessages !== undefined
+      ? (overrides.maxMessages === Infinity ? 0 : normalizePositiveInt(overrides.maxMessages, 0))
+      : messageRetention.maxMessages
+    const maxMessagesPerThread = overrides.maxMessagesPerThread !== undefined
+      ? (overrides.maxMessagesPerThread === Infinity ? 0 : normalizePositiveInt(overrides.maxMessagesPerThread, 0))
+      : messageRetention.maxMessagesPerThread
+    const maxAgeMs = overrides.maxAgeMs !== undefined
+      ? (overrides.maxAgeMs === Infinity ? 0 : normalizePositiveInt(overrides.maxAgeMs, 0))
+      : messageRetention.maxAgeMs
+    const incrementalVacuumPages = overrides.incrementalVacuumPages !== undefined
+      ? normalizePositiveInt(overrides.incrementalVacuumPages, 0)
+      : messageRetention.incrementalVacuumPages
+    const walCheckpointOnPrune = overrides.walCheckpointOnPrune !== undefined
+      ? overrides.walCheckpointOnPrune
+      : messageRetention.walCheckpointOnPrune
+    if (!maxMessages && !maxMessagesPerThread && !maxAgeMs) {
+      return { deleted: 0, autoVacuum: 0, vacuumed: false }
+    }
+
+    pruning = true
+    try {
+      const db = await openMetaConnection()
+      const tableCheck = db.get(
+        `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ?`,
+        [messagesTableName]
+      )
+      if (!tableCheck) {
+        return { deleted: 0, autoVacuum: 0, vacuumed: false }
+      }
+
+      const targetSessionId = overrides.sessionId ? String(overrides.sessionId) : null
+      let deleted = 0
+      await db.runInTransaction(() => {
+        if (maxAgeMs > 0) {
+          const cutoff = Date.now() - maxAgeMs
+          if (targetSessionId) {
+            db.run(
+              `DELETE FROM ${messagesTableName} WHERE session_id = ? AND timestamp_ms IS NOT NULL AND timestamp_ms < ?`,
+              [targetSessionId, cutoff]
+            )
+          } else {
+            db.run(
+              `DELETE FROM ${messagesTableName} WHERE timestamp_ms IS NOT NULL AND timestamp_ms < ?`,
+              [cutoff]
+            )
+          }
+          const c = db.get('SELECT changes() AS total')
+          deleted += Number(c?.total || 0)
+        }
+
+        const sessions: Array<{ session_id?: string }> = (maxMessagesPerThread > 0 || maxMessages > 0)
+          ? (targetSessionId
+            ? [{ session_id: targetSessionId }]
+            : db.all(`SELECT DISTINCT session_id FROM ${messagesTableName}`))
+          : []
+
+        if (maxMessagesPerThread > 0) {
+          for (const row of sessions) {
+            if (!row?.session_id) continue
+            const threads: Array<{ thread_jid?: string }> = db.all(
+              `SELECT thread_jid, COUNT(*) AS cnt FROM ${messagesTableName} WHERE session_id = ? GROUP BY thread_jid HAVING cnt > ?`,
+              [row.session_id, maxMessagesPerThread]
+            )
+            for (const t of threads) {
+              if (!t?.thread_jid) continue
+              db.run(
+                `DELETE FROM ${messagesTableName} WHERE session_id = ? AND thread_jid = ? AND rowid NOT IN (SELECT rowid FROM ${messagesTableName} WHERE session_id = ? AND thread_jid = ? ORDER BY timestamp_ms DESC, rowid DESC LIMIT ?)`,
+                [row.session_id, t.thread_jid, row.session_id, t.thread_jid, maxMessagesPerThread]
+              )
+              const c = db.get('SELECT changes() AS total')
+              deleted += Number(c?.total || 0)
+            }
+          }
+        }
+
+        if (maxMessages > 0) {
+          for (const row of sessions) {
+            if (!row?.session_id) continue
+            db.run(
+              `DELETE FROM ${messagesTableName} WHERE session_id = ? AND rowid NOT IN (SELECT rowid FROM ${messagesTableName} WHERE session_id = ? ORDER BY COALESCE(timestamp_ms, 0) DESC, rowid DESC LIMIT ?)`,
+              [row.session_id, row.session_id, maxMessages]
+            )
+            const c = db.get('SELECT changes() AS total')
+            deleted += Number(c?.total || 0)
+          }
+        }
+      })
+
+      let autoVacuum = 0
+      let vacuumed = false
+      try {
+        const av = db.get('PRAGMA auto_vacuum')
+        autoVacuum = Number(av?.auto_vacuum ?? 0)
+        if (deleted > 0 && autoVacuum === 2) {
+          if (incrementalVacuumPages > 0) {
+            db.exec(`PRAGMA incremental_vacuum(${incrementalVacuumPages})`)
+          } else {
+            db.exec('PRAGMA incremental_vacuum')
+          }
+          vacuumed = true
+        }
+      } catch {}
+
+      if (deleted > 0 && walCheckpointOnPrune) {
+        const mode = typeof walCheckpointOnPrune === 'string' ? walCheckpointOnPrune : 'PASSIVE'
+        await runCheckpoint(mode)
+      }
+
+      return { deleted, autoVacuum, vacuumed }
+    } catch (err: any) {
+      console.warn('[zapo-store] SQLite message prune failed:', err?.message || err)
+      return { deleted: 0, autoVacuum: 0, vacuumed: false }
+    } finally {
+      pruning = false
+    }
+  }
+
+  const runVacuum = async ({ enableIncrementalAutoVacuum = true }: { enableIncrementalAutoVacuum?: boolean } = {}) => {
+    if (closed) return { autoVacuum: 0, checkpoint: null }
+    const db = await openMetaConnection()
+    if (enableIncrementalAutoVacuum) {
+      try { db.exec('PRAGMA auto_vacuum = INCREMENTAL') } catch {}
+    }
+    db.exec('VACUUM')
+    const checkpoint = await runCheckpoint('TRUNCATE')
+    let autoVacuum = 0
+    try {
+      const av = db.get('PRAGMA auto_vacuum')
+      autoVacuum = Number(av?.auto_vacuum ?? 0)
+    } catch {}
+    return { autoVacuum, checkpoint }
+  }
+
+  const hasRetentionRule = () => Boolean(messageRetention.maxMessages || messageRetention.maxMessagesPerThread || messageRetention.maxAgeMs)
+
+  const maybeSchedulePruneAfterWrites = (count: number) => {
+    if (!messageRetention.enabled || !messageRetention.pruneEveryWrites || closed) return
+    if (!hasRetentionRule()) return
+    writesSincePrune += count
+    if (writesSincePrune >= messageRetention.pruneEveryWrites) {
+      writesSincePrune = 0
+      pruneMessages().catch(() => {})
+    }
+  }
+
+  const startPruneTimer = () => {
+    if (pruneTimer || closed) return
+    if (!messageRetention.enabled || !messageRetention.pruneIntervalMs) return
+    if (!hasRetentionRule()) return
+    pruneTimer = setInterval(() => {
+      pruneMessages().catch(() => {})
+    }, messageRetention.pruneIntervalMs)
+    if (typeof pruneTimer.unref === 'function') pruneTimer.unref()
+  }
+
+  const stopPruneTimer = () => {
+    if (pruneTimer) {
+      clearInterval(pruneTimer)
+      pruneTimer = null
+    }
   }
 
   const wrappedStores: Record<string, (sessionId: string) => any> = {}
@@ -600,6 +992,28 @@ export function createZapoSqliteBackend(dbPathOrOptions: any = './sessions/zapo-
           else credsCache.delete(id)
           return creds
         }
+      } else if (domain === 'messages' && messageRetention.enabled) {
+        const origUpsert = instance.upsert.bind(instance)
+        instance.upsert = async (record: any) => {
+          const sanitized = sanitizeMessageRecordForStorage(record, messageRetention)
+          if (!sanitized) return
+          const res = await origUpsert(sanitized)
+          maybeSchedulePruneAfterWrites(1)
+          return res
+        }
+        const origUpsertBatch = instance.upsertBatch.bind(instance)
+        instance.upsertBatch = async (records: any[]) => {
+          if (!Array.isArray(records) || records.length === 0) return
+          const sanitizedList: any[] = []
+          for (const rec of records) {
+            const sanitized = sanitizeMessageRecordForStorage(rec, messageRetention)
+            if (sanitized) sanitizedList.push(sanitized)
+          }
+          if (sanitizedList.length === 0) return
+          const res = await origUpsertBatch(sanitizedList)
+          maybeSchedulePruneAfterWrites(sanitizedList.length)
+          return res
+        }
       }
       ctx.domains[domain] = { store: instance }
       return instance
@@ -621,20 +1035,35 @@ export function createZapoSqliteBackend(dbPathOrOptions: any = './sessions/zapo-
       await openMetaConnection(sessionId)
       await loadLidMappings()
       await loadCredentials(sessionId)
+      if (messageRetention.enabled && hasRetentionRule()) {
+        await pruneMessages({ sessionId })
+        startPruneTimer()
+      }
     },
     getCredentials(sessionId = 'default') {
       return credsCache.get(String(sessionId || 'default')) || null
     },
     loadCredentials,
+    pruneMessages,
+    checkpoint: runCheckpoint,
+    vacuum: runVacuum,
     async flush(sessionId = 'default') {
       await flushLidNow()
       const ctx = getSessionContext(sessionId)
       if (ctx.domains.auth?.store && !credsCache.has(ctx.sessionId)) {
         await loadCredentials(ctx.sessionId).catch(() => {})
       }
+      if (opts.walCheckpointOnFlush) {
+        const mode = typeof opts.walCheckpointOnFlush === 'string' ? opts.walCheckpointOnFlush : 'PASSIVE'
+        await runCheckpoint(mode)
+      }
     },
     async close() {
+      stopPruneTimer()
       await flushLidNow()
+      if (!useExternalConnection && metaConn && messageRetention.walCheckpointOnClose) {
+        await runCheckpoint('TRUNCATE')
+      }
       closed = true
       if (!useExternalConnection && metaConn) {
         const conn = metaConn
@@ -675,14 +1104,31 @@ export function createZapoSqliteBackend(dbPathOrOptions: any = './sessions/zapo-
  * `identity`, `senderKey`, `privacyToken`) while persisting all 11 domains.
  */
 export function createZapoSqliteStore(dbPathOrOptions: any = './sessions/zapo-store.sqlite', options: Record<string, any> = {}) {
+  const effectiveOpts: Record<string, any> = typeof dbPathOrOptions === 'string'
+    ? { ...options, path: dbPathOrOptions }
+    : { ...options, ...(dbPathOrOptions || {}) }
   const sqliteBackend = createZapoSqliteBackend(dbPathOrOptions, options)
-  const useSqliteCaches = Boolean(options?.useSqliteCaches)
+  const useSqliteCaches = Boolean(effectiveOpts?.useSqliteCaches)
+  const baseProviders: Record<string, any> = effectiveOpts?.providers
+    ? { ...effectiveOpts.providers }
+    : { ...SQLITE_PERSISTENT_PROVIDERS }
+  if (!effectiveOpts?.providers?.messages) {
+    if (effectiveOpts?.messages === false || effectiveOpts?.messages === 'none') {
+      baseProviders.messages = 'none'
+    } else if (effectiveOpts?.messages === 'memory') {
+      baseProviders.messages = 'memory'
+    }
+  }
+  const messageRetention = resolveMessageRetention(effectiveOpts?.messages)
   const store = createStore({
     backends: { sqlite: sqliteBackend.backend as any },
-    providers: (options?.providers || SQLITE_PERSISTENT_PROVIDERS) as any,
-    cacheProviders: (options?.cacheProviders || (useSqliteCaches ? SQLITE_CACHE_PROVIDERS : undefined)) as any,
-    cacheLayer: options?.cacheLayer === false ? undefined : ((options?.cacheLayer || DEFAULT_CACHE_LAYER) as any),
-    logger: options?.logger
+    providers: baseProviders as any,
+    cacheProviders: (effectiveOpts?.cacheProviders || (useSqliteCaches ? SQLITE_CACHE_PROVIDERS : undefined)) as any,
+    cacheLayer: effectiveOpts?.cacheLayer === false ? undefined : ((effectiveOpts?.cacheLayer || DEFAULT_CACHE_LAYER) as any),
+    memory: effectiveOpts?.messages === 'memory' && messageRetention.maxMessages > 0
+      ? { limits: { messages: messageRetention.maxMessages } }
+      : undefined,
+    logger: effectiveOpts?.logger
   })
 
   const origClose = sqliteBackend.close
@@ -722,21 +1168,25 @@ export function createZapoStore(sessionDir = './sessions', options: Record<strin
   }
 
   const fileBackend = createZapoFileBackend(sessionDir)
+  const fileProviders: Record<string, any> = {
+    auth: 'file',
+    signal: 'file',
+    preKey: 'file',
+    session: 'file',
+    identity: 'file',
+    senderKey: 'file',
+    appState: 'file',
+    privacyToken: 'file',
+    messages: options?.messages === false || options?.messages === 'none'
+      ? 'none'
+      : (options?.messages === 'memory' ? 'memory' : 'file'),
+    threads: 'file',
+    contacts: 'file',
+    ...(options?.providers || {})
+  }
   const store = createStore({
     backends: { file: fileBackend.backend as any },
-    providers: {
-      auth: 'file',
-      signal: 'file',
-      preKey: 'file',
-      session: 'file',
-      identity: 'file',
-      senderKey: 'file',
-      appState: 'file',
-      privacyToken: 'file',
-      messages: 'file',
-      threads: 'file',
-      contacts: 'file'
-    }
+    providers: fileProviders as any
   })
 
   const origClose = fileBackend.close
