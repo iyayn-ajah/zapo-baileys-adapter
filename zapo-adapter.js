@@ -3132,6 +3132,29 @@ export function makeWASocket(connectionOptions = {}) {
   }
   const queryTimeoutFallback = 30000
   const defaultQueryTimeoutMs = positiveTimeout(connectionOptions.defaultQueryTimeoutMs, queryTimeoutFallback)
+  const createTimeoutDiagnosticLogger = (bindings = {}) => {
+    const noop = () => {}
+    return {
+      level: 'error',
+      trace: noop,
+      debug: noop,
+      info: noop,
+      warn: (msg, meta) => {
+        if (
+          msg === 'query node timeout' ||
+          (msg === 'query failed' && /query timeout/i.test(String(meta?.message || '')))
+        ) {
+          let detail = ''
+          try {
+            detail = ' ' + JSON.stringify({ ...bindings, ...(meta && typeof meta === 'object' ? meta : {}) })
+          } catch {}
+          console.warn(`[zapo-adapter] ${msg}${detail}`)
+        }
+      },
+      error: noop,
+      child: (childBindings) => createTimeoutDiagnosticLogger({ ...bindings, ...(childBindings && typeof childBindings === 'object' ? childBindings : {}) })
+    }
+  }
   const client = new WaClient(
     {
       store: zapoStore.store,
@@ -3153,7 +3176,7 @@ export function makeWASocket(connectionOptions = {}) {
         generateProbe: true
       }
     },
-    createNoopLogger()
+    createTimeoutDiagnosticLogger()
   )
 
   const GROUP_META_TTL_MS = 60_000
@@ -4442,7 +4465,10 @@ export function makeWASocket(connectionOptions = {}) {
     },
 
     async profilePictureUrl(jid, type = 'image') {
-      const targetJid = String(jid || '')
+      const targetJid = String(jid || '').trim()
+      if (!targetJid || isStatusBroadcastJid(targetJid) || isBroadcastJid(targetJid)) {
+        return null
+      }
       if (isNewsletterJid(targetJid)) {
         try {
           const meta = await fetchNewsletterMetadataWithFallback(normalizeNewsletterJid(targetJid), 'JID', {
@@ -4461,7 +4487,7 @@ export function makeWASocket(connectionOptions = {}) {
         return null
       }
       const picType = type === 'image' ? 'image' : 'preview'
-      const res = await client.profile.getProfilePicture(jid, picType)
+      const res = await client.profile.getProfilePicture(targetJid, picType)
       return res?.url || null
     },
 
