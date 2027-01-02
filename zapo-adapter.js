@@ -2588,13 +2588,6 @@ function parseRawNewsletterEnvelope(envelope) {
 }
 
 const NEWSLETTER_DISALLOWED_CONTEXT_KEYS = [
-  'quotedMessageId',
-  'quotedMessage',
-  'quotedParticipant',
-  'quotedRemoteJid',
-  'stanzaId',
-  'participant',
-  'remoteJid',
   'mentionedJids',
   'mentionedJid',
   'isSpoiler',
@@ -2628,6 +2621,43 @@ function stripNewsletterContextInfo(ctx) {
     }
   }
   return Object.keys(clean).length > 0 ? clean : undefined
+}
+
+function mergeNewsletterQuoteContext(contextInfo, quote, targetJid) {
+  const merged = contextInfo && typeof contextInfo === 'object' ? { ...contextInfo } : {}
+  if (merged.raw && typeof merged.raw === 'object' && !Array.isArray(merged.raw)) {
+    merged.raw = { ...merged.raw }
+  }
+  if (quote?.key?.id) {
+    merged.quotedMessageId = quote.key.id
+    if (merged.raw) merged.raw.stanzaId = quote.key.id
+    if (quote.key.participant) {
+      merged.quotedParticipant = quote.key.participant
+      if (merged.raw) merged.raw.participant = quote.key.participant
+    }
+    if (quote.key.remoteJid && quote.key.remoteJid !== targetJid) {
+      merged.quotedRemoteJid = quote.key.remoteJid
+      if (merged.raw) merged.raw.remoteJid = quote.key.remoteJid
+    }
+    if (quote.message) {
+      merged.quotedMessage = quote.message
+      if (merged.raw) merged.raw.quotedMessage = quote.message
+    }
+  }
+  return Object.keys(merged).length > 0 ? merged : undefined
+}
+
+function hasNewsletterQuoteFields(sendOpts) {
+  if (!sendOpts || typeof sendOpts !== 'object') return false
+  if (sendOpts.quote?.key?.id) return true
+  const ctx = sendOpts.contextInfo
+  if (!ctx || typeof ctx !== 'object') return false
+  return Boolean(
+    ctx.quotedMessageId ||
+    ctx.quotedMessage ||
+    ctx.raw?.stanzaId ||
+    ctx.raw?.quotedMessage
+  )
 }
 
 function stripNewsletterMessageContextInfo(msg, seen = new WeakSet()) {
@@ -3487,6 +3517,14 @@ export function makeWASocket(connectionOptions = {}) {
   }
 
   async function sendDirectWithLidFallback(to, payload, sendOpts) {
+    if (isNewsletterJid(to) && hasNewsletterQuoteFields(sendOpts) && typeof client.newsletter?.send === 'function') {
+      const nlCtx = mergeNewsletterQuoteContext(stripNewsletterContextInfo(sendOpts?.contextInfo), sendOpts?.quote, to)
+      return await client.newsletter.send(to, payload, {
+        stanzaId: sendOpts?.id,
+        contextInfo: nlCtx,
+        additionalAttributes: sendOpts?.additionalAttributes
+      })
+    }
     const isPnUser = isUserJid(to)
     const knownLid = isPnUser ? await resolveKnownLidForPn(to) : null
     const primaryTarget = knownLid || to
@@ -3708,10 +3746,9 @@ export function makeWASocket(connectionOptions = {}) {
       const normalizedMessage = isNewsletter ? stripNewsletterMessageContextInfo(baseMessage) : baseMessage
       const customNodes = sanitizeAdditionalNodesForMessage(to, normalizedMessage, options.additionalNodes)
       const messageId = options.messageId || generateMessageID()
-      const quote = isNewsletter ? undefined : buildQuoteOption(options.quoted)
-      const contextInfo = isNewsletter
-        ? undefined
-        : buildContextInfoFromOptions(normalizedMessage, options)
+      const quote = buildQuoteOption(options.quoted)
+      const rawContextInfo = buildContextInfoFromOptions(normalizedMessage, options)
+      const contextInfo = isNewsletter ? stripNewsletterContextInfo(rawContextInfo) : rawContextInfo
       const mentions = !isNewsletter && Array.isArray(options.mentions) && options.mentions.length
         ? options.mentions
         : undefined
@@ -3763,7 +3800,7 @@ export function makeWASocket(connectionOptions = {}) {
     async sendMessage(jid, content, options = {}) {
       const to = normalizeRecipientJid(String(jid || ''))
       const isNewsletter = isNewsletterJid(to)
-      const quote = isNewsletter ? undefined : buildQuoteOption(options.quoted)
+      const quote = buildQuoteOption(options.quoted)
       const rawContextInfo = buildContextInfoFromOptions(content, options)
       const contextInfo = isNewsletter ? stripNewsletterContextInfo(rawContextInfo) : rawContextInfo
       const sendOpts = {
