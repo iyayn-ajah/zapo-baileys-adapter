@@ -2693,10 +2693,16 @@ function buildContextInfoFromOptions(content, options) {
     if (Array.isArray(srcCtx.mentionedJid)) ctx.mentionedJids = srcCtx.mentionedJid
     if (Array.isArray(srcCtx.mentionedJids)) ctx.mentionedJids = srcCtx.mentionedJids
     if (srcCtx.expiration) ctx.expirationSeconds = Number(srcCtx.expiration)
-    ctx.raw = srcCtx
+    ctx.raw = { ...srcCtx }
   }
-  if (Array.isArray(content?.mentions) && content.mentions.length) {
-    ctx.mentionedJids = content.mentions
+  const explicitMentions = Array.isArray(content?.mentions) && content.mentions.length
+    ? content.mentions
+    : (Array.isArray(options?.mentions) && options.mentions.length ? options.mentions : null)
+  if (explicitMentions) {
+    ctx.mentionedJids = explicitMentions
+    if (ctx.raw) {
+      ctx.raw.mentionedJid = [...explicitMentions]
+    }
   }
   return Object.keys(ctx).length ? ctx : undefined
 }
@@ -3702,8 +3708,18 @@ export function makeWASocket(connectionOptions = {}) {
       const normalizedMessage = isNewsletter ? stripNewsletterMessageContextInfo(baseMessage) : baseMessage
       const customNodes = sanitizeAdditionalNodesForMessage(to, normalizedMessage, options.additionalNodes)
       const messageId = options.messageId || generateMessageID()
+      const quote = isNewsletter ? undefined : buildQuoteOption(options.quoted)
+      const contextInfo = isNewsletter
+        ? undefined
+        : buildContextInfoFromOptions(normalizedMessage, options)
+      const mentions = !isNewsletter && Array.isArray(options.mentions) && options.mentions.length
+        ? options.mentions
+        : undefined
       const sendOpts = {
         id: messageId,
+        ...(quote ? { quote } : {}),
+        ...(contextInfo ? { contextInfo } : {}),
+        ...(mentions ? { mentions } : {}),
         ...(options.additionalAttributes ? { additionalAttributes: options.additionalAttributes } : {}),
         ...(customNodes.length ? { customNodes } : {})
       }
