@@ -2810,6 +2810,10 @@ function isQueryTimeoutError(err) {
   return Boolean(err && /query timeout/i.test(String(err.message || err)))
 }
 
+function isClientDisconnectedError(err) {
+  return Boolean(err && /client is not connected|not connected|connection closed|socket closed/i.test(String(err.message || err)))
+}
+
 function unwrapButtonEnvelope(message) {
   if (!message || typeof message !== 'object') return message
   let current = message
@@ -3133,12 +3137,25 @@ export function makeWASocket(connectionOptions = {}) {
   const queryTimeoutFallback = 30000
   const defaultQueryTimeoutMs = positiveTimeout(connectionOptions.defaultQueryTimeoutMs, queryTimeoutFallback)
   let lastSignalKeyFetchError = null
+  const pendingQueryMeta = new Map()
+  const recordQueryMeta = (id, tag, type, timeoutMs) => {
+    if (!id) return
+    if (pendingQueryMeta.size >= 256) {
+      const oldestKey = pendingQueryMeta.keys().next().value
+      if (oldestKey !== undefined) pendingQueryMeta.delete(oldestKey)
+    }
+    pendingQueryMeta.set(String(id), { tag: tag ? String(tag) : undefined, type: type ? String(type) : undefined, timeoutMs, at: Date.now() })
+  }
   const createTimeoutDiagnosticLogger = (bindings = {}) => {
     const noop = () => {}
     return {
       level: 'error',
       trace: noop,
-      debug: noop,
+      debug: (msg, meta) => {
+        if (msg === 'sending query node' && bindings?.id && meta && typeof meta === 'object') {
+          recordQueryMeta(bindings.id, meta.tag, meta.type, meta.timeoutMs)
+        }
+      },
       info: noop,
       warn: (msg, meta) => {
         const text = String(msg || '')
@@ -3154,9 +3171,15 @@ export function makeWASocket(connectionOptions = {}) {
           (text === 'query failed' && /query timeout/i.test(String(meta?.message || ''))) ||
           isSignalKeyWarn
         ) {
+          const qMeta = bindings?.id ? pendingQueryMeta.get(String(bindings.id)) : undefined
           let detail = ''
           try {
-            detail = ' ' + JSON.stringify({ ...bindings, ...(meta && typeof meta === 'object' ? meta : {}) })
+            const merged = {
+              ...(qMeta ? { tag: qMeta.tag, type: qMeta.type } : {}),
+              ...bindings,
+              ...(meta && typeof meta === 'object' ? meta : {})
+            }
+            detail = ' ' + JSON.stringify(merged)
           } catch {}
           console.warn(`[zapo-adapter] ${text}${detail}`)
         }
@@ -3401,8 +3424,24 @@ export function makeWASocket(connectionOptions = {}) {
     return /direct fanout missing signal sessions/i.test(String(err?.message || err || ''))
   }
 
+  function enrichQueryTimeoutError(err) {
+    if (!isQueryTimeoutError(err)) return err
+    const msg = String(err?.message || err)
+    const idMatch = msg.match(/query timeout \(([^)]+)\)/i)
+    const qId = idMatch ? idMatch[1] : null
+    const qMeta = qId ? pendingQueryMeta.get(qId) : null
+    if (qId) pendingQueryMeta.delete(qId)
+    if (qMeta && (qMeta.tag || qMeta.type) && !/\(tag:/i.test(msg)) {
+      const parts = []
+      if (qMeta.tag) parts.push(`tag: ${qMeta.tag}`)
+      if (qMeta.type) parts.push(`type: ${qMeta.type}`)
+      return new Error(`${msg} (${parts.join(', ')})`, { cause: err })
+    }
+    return err
+  }
+
   function enrichDirectFanoutError(err) {
-    if (!isDirectFanoutMissingSessionError(err)) return err
+    if (!isDirectFanoutMissingSessionError(err)) return enrichQueryTimeoutError(err)
     if (lastSignalKeyFetchError && (Date.now() - lastSignalKeyFetchError.at) < 15000) {
       const wrapped = new Error(`${err?.message || String(err)} (cause: ${lastSignalKeyFetchError.message})`, { cause: err })
       return wrapped
@@ -3448,7 +3487,9 @@ export function makeWASocket(connectionOptions = {}) {
     try {
       return await client.message.send(primaryTarget, payload, sendOpts)
     } catch (err) {
-      if (!isDirectFanoutMissingSessionError(err)) throw err
+      if (isClientDisconnectedError(err)) throw err
+      if (!isDirectFanoutMissingSessionError(err)) throw enrichQueryTimeoutError(err)
+      if (wsReadyState === 3) throw enrichDirectFanoutError(err)
       if (primaryTarget !== to) {
         try {
           return await client.message.send(to, payload, sendOpts)
@@ -3682,16 +3723,18 @@ export function makeWASocket(connectionOptions = {}) {
       } catch (err) {
         if (isNewsletter) {
           console.warn('[zapo-adapter] newsletter relayMessage failed:', to, err?.message || String(err))
-          throw err
+          throw enrichQueryTimeoutError(err)
         }
-        if (!isQueryTimeoutError(err)) throw err
+        if (!isQueryTimeoutError(err) || wsReadyState === 3) throw enrichQueryTimeoutError(err)
+        const enrichedErr = enrichQueryTimeoutError(err)
         console.warn('[zapo-adapter] relayMessage timeout:', {
           to,
           messageId,
           hasGroupInvite: Boolean(normalizedMessage?.groupInviteMessage),
-          message: err?.message || String(err)
+          message: enrichedErr?.message || String(enrichedErr)
         })
         await delay(500)
+        if (wsReadyState === 3) throw enrichedErr
         res = await sendDirectWithLidFallback(to, normalizedMessage, {
           ...sendOpts,
           disableGroupEphemeralAutoInject: true,
@@ -4198,6 +4241,10 @@ export function makeWASocket(connectionOptions = {}) {
       if (cached && (Date.now() - cached.ts) < GROUP_META_TTL_MS) {
         return cached.data
       }
+      if (wsReadyState === 3 && cached?.data) {
+        console.warn('[zapo-adapter] groupMetadata returning cached data while disconnected:', key)
+        return cached.data
+      }
       const inFlight = groupMetaInFlight.get(key)
       if (inFlight) return await inFlight
 
@@ -4207,8 +4254,9 @@ export function makeWASocket(connectionOptions = {}) {
           try {
             meta = await client.group.queryGroupMetadata(key)
           } catch (err) {
-            if (!isQueryTimeoutError(err)) throw err
-            await delay(500)
+            if (!isQueryTimeoutError(err) || wsReadyState === 3) throw err
+            await delay(1000)
+            if (wsReadyState === 3) throw err
             meta = await client.group.queryGroupMetadata(key)
           }
           const mapped = mapGroupMetadataToBaileys(meta)
@@ -4223,11 +4271,18 @@ export function makeWASocket(connectionOptions = {}) {
           }
           return mapped
         } catch (err) {
-          if (isQueryTimeoutError(err)) {
-            console.warn('[zapo-adapter] groupMetadata timeout:', key, err?.message || String(err))
+          const enrichedErr = enrichQueryTimeoutError(err)
+          if (isQueryTimeoutError(err) || isClientDisconnectedError(err)) {
+            console.warn(
+              isQueryTimeoutError(err)
+                ? '[zapo-adapter] groupMetadata timeout:'
+                : '[zapo-adapter] groupMetadata skipped while disconnected:',
+              key,
+              enrichedErr?.message || String(enrichedErr)
+            )
             if (cached?.data) return cached.data
           }
-          throw err
+          throw enrichedErr
         } finally {
           groupMetaInFlight.delete(key)
         }
@@ -4837,16 +4892,20 @@ export function makeWASocket(connectionOptions = {}) {
   })
 
   client.on('auth_paired', async ({ credentials }) => {
-    syncIdentityFromClient()
-    await zapoStore.flush(sessionId).catch(() => {})
-    ev.emit('creds.update', {
-      registered: true,
-      me: credentials?.meJid ? {
-        id: jidNormalizedUser(credentials.meJid),
-        lid: credentials.meLid ? jidNormalizedUser(credentials.meLid) : undefined
-      } : undefined
-    })
-    ev.emit('connection.update', { isNewLogin: true })
+    try {
+      syncIdentityFromClient()
+      await zapoStore.flush(sessionId).catch(() => {})
+      ev.emit('creds.update', {
+        registered: true,
+        me: credentials?.meJid ? {
+          id: jidNormalizedUser(credentials.meJid),
+          lid: credentials.meLid ? jidNormalizedUser(credentials.meLid) : undefined
+        } : undefined
+      })
+      ev.emit('connection.update', { isNewLogin: true })
+    } catch (err) {
+      console.warn('[zapo-adapter] auth_paired handler failed:', err?.message || String(err))
+    }
   })
 
   client.on('connection', (event) => {
